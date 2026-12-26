@@ -34,6 +34,9 @@ speculative decoding, где ОРИГИНАЛ остаётся нетронут�
   draft     вырезать draft GGUF + напечатать готовую команду запуска с -md
   truncate  вырезать быстрый автономный GGUF (~x2, ценой качества)
   bench     замерить tok/s: baseline против speculative decoding, дать коэффициент
+  speedup   авто-подбор рантайм-конфига (ngram-mod, flash-attn, draft-пара) на
+            НЕизменённом файле: байты, размер и качество модели остаются прежними,
+            растёт только tok/s
   selftest  самотест на синтетических GGUF (dense F32 + квантованные + MoE)
 
 Требования: pip install gguf numpy
@@ -466,6 +469,8 @@ def resolve_layers(args, n_layers: int, kind: str) -> int:
 
 
 def mode_carve(args, kind: str) -> None:
+    if os.path.abspath(args.output) == os.path.abspath(args.model):
+        die("выходной файл совпадает с входным: скрипт никогда не перезаписывает исходную модель")
     reader, tmap = load(args.model)
     info = model_info(reader, tmap)
     n_layers = info["n_layers"]
@@ -556,6 +561,60 @@ def mode_bench(args) -> None:
     else:
         log("прироста нет: на таком тексте черновик редко угадывает; "
             "попробуйте --spec-type ngram-mod или другой промпт (код/повторы)")
+
+
+def mode_speedup(args) -> None:
+    tools = find_tools()
+    tool = tools.get("llama-cli")
+    if not tool:
+        die("llama-cli не найден; speedup невозможен")
+    if not os.path.isfile(args.model):
+        die(f"файл не найден: {args.model}")
+    help_text = run_capture([tool, "--help"], 60)[1]
+    flags = probe_flags(help_text)
+    base = [tool, "-m", args.model, "-p", args.prompt, "-n", str(args.n)]
+    if args.threads:
+        base += ["-t", str(args.threads)]
+    configs: List[Tuple[str, List[str]]] = [("baseline", base)]
+    if flags.get("type"):
+        ng = build_ngram_cmd(tool, args.model, flags, 24, 16, 32, args.threads)
+        ng += ["-p", args.prompt, "-n", str(args.n)]
+        configs.append(("ngram-mod", ng))
+        if "-fa" in help_text or "--flash-attn" in help_text:
+            configs.append(("ngram-mod + flash-attn", ng + ["-fa", "on"]))
+    if args.draft and os.path.isfile(args.draft):
+        for nmax in (8, 16):
+            sp = build_spec_cmd(tool, args.model, args.draft, flags, nmax,
+                                max(1, nmax // 4), 0.0, args.threads)
+            sp += ["-p", args.prompt, "-n", str(args.n)]
+            configs.append((f"draft n-max={nmax}", sp))
+    elif args.draft:
+        warn(f"draft-файл не найден: {args.draft} — пары пропущены")
+    log("байты модели не изменяются: подбирается только рантайм-конфигурация "
+        "(размер и качество модели остаются прежними)")
+    results: List[Tuple[str, float, List[str]]] = []
+    for name, cmd in configs:
+        log(f"прогон '{name}': {fmt_cmd(cmd)}")
+        rc, out = run_capture(cmd, args.timeout)
+        tps = parse_tps(out)
+        if tps is None:
+            warn(f"'{name}' не дал tok/s (rc={rc}), пропущен")
+            continue
+        results.append((name, tps, cmd))
+        log(f"  '{name}': {tps:.2f} tok/s")
+    if not results:
+        die("ни одна конфигурация не дала tok/s")
+    best = max(results, key=lambda r: r[1])
+    ratio = best[1] / results[0][1]
+    log(f"лучшая конфигурация: '{best[0]}' — {best[1]:.2f} tok/s "
+        f"(baseline {results[0][1]:.2f} tok/s, коэффициент x{ratio:.2f})")
+    log("команда: " + fmt_cmd(best[2]))
+    if args.out:
+        Path(args.out).write_text(fmt_cmd(best[2]) + "\n", encoding="utf-8")
+        log(f"команда сохранена в {args.out}")
+    if ratio < 1.3:
+        log("прироста нет: на таком промпте speculation не угадывает; "
+            "повторите на коде/повторяющемся тексте или увеличьте -n")
 
 
 class FakeTensor:
@@ -704,6 +763,17 @@ def main() -> None:
     p.add_argument("--draft-n-max", type=int, default=8)
     p.add_argument("--timeout", type=int, default=900)
     p.set_defaults(func=mode_bench)
+
+    p = sub.add_parser("speedup", help="авто-подбор рантайм-конфига на НЕизменённом файле "
+                                       "(те же размер и качество, только tok/s)")
+    p.add_argument("model")
+    p.add_argument("-n", type=int, default=128)
+    p.add_argument("-p", "--prompt", default="Расскажи подробно, как устроен транзформер.")
+    p.add_argument("-t", "--threads", type=int, default=None)
+    p.add_argument("--draft", default=None, help="путь к draft.gguf для парных прогонов")
+    p.add_argument("--timeout", type=int, default=900)
+    p.add_argument("-o", "--out", default=None, help="сохранить лучшую команду в файл")
+    p.set_defaults(func=mode_speedup)
 
     p = sub.add_parser("selftest", help="самотест на синтетических GGUF")
     p.set_defaults(func=mode_selftest)
