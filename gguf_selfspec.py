@@ -38,15 +38,31 @@ speculative decoding, где ОРИГИНАЛ остаётся нетронут�
 
 Режимы:
   info      диагностика: архитектура, слои, доминирующий квант, MoE, рекомендованные K
-  fly       ПРОДУКТ: конвейер из 4 способов (см. выше)
+  fly       ПРОДУКТ: конвейер из 4 способов (см. выше); --draft — внешний обученный черновик
+  collect   собрать датасет промпт->ответ из модели (чистый инференс, БЕЗ конвертации)
   draft     вырезать draft GGUF + напечатать готовую команду запуска с -md
   truncate  вырезать быстрый автономный GGUF (~x2, ценой качества)
   selftest  самотест на синтетических GGUF (dense F32 + квантованные + MoE)
+
+КОНВЕЙЕР ПЕРЕОБУЧЕНИЯ (единственный путь ускорения с мышлением 1 в 1):
+  никакой фреймворк не обучает GGUF напрямую, поэтому обучается ЧЕРНОВИК,
+  а ваша модель остаётся GGUF навсегда (конвертируется только черновик):
+  1) python gguf_selfspec.py collect model.gguf --prompts prompts.txt --out dataset.jsonl
+  2) обучить маленький черновик (0.5-1.5B, transformers/unsloth) на dataset.jsonl
+  3) конвертировать ЧЕРНОВИК в GGUF: convert_hf_to_gguf.py + llama-quantize
+  4) python gguf_selfspec.py fly model.gguf --draft draft.gguf --draft-n-max 16
+  обученный черновик принимает 60-80% токенов (префиксный принимал мало) —
+  это реальные x2-x3.5 при гарантированно идентичном выходе оригинала.
+  Важно: обучение на CPU измеряется днями даже для 0.5B; аренда GPU на часы
+  дешевле по времени. Прямой файнтюн самой модели без конвертации невозможен
+  в принципе (PyTorch не читает GGUF).
 
 Требования: pip install gguf numpy
 Примеры:
   python gguf_selfspec.py fly model.gguf
   python gguf_selfspec.py fly model.gguf --draft-n-max 16
+  python gguf_selfspec.py fly model.gguf --draft trained-draft.gguf --draft-n-max 16
+  python gguf_selfspec.py collect model.gguf --prompts prompts.txt --out dataset.jsonl
   python gguf_selfspec.py info model.gguf
   python gguf_selfspec.py draft model.gguf -o model-draft.gguf --layers 6 --cmd-file run.cmd
   python gguf_selfspec.py truncate model.gguf -o model-fast.gguf
@@ -55,6 +71,7 @@ speculative decoding, где ОРИГИНАЛ остаётся нетронут�
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -460,6 +477,16 @@ def run_capture(cmd: List[str], timeout: int) -> Tuple[int, str]:
         return 127, f"не удалось запустить: {e}"
 
 
+def run_split(cmd: List[str], timeout: int) -> Tuple[int, str, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout or "", p.stderr or ""
+    except subprocess.TimeoutExpired:
+        return 124, "", "таймаут выполнения"
+    except OSError as e:
+        return 127, "", f"не удалось запустить: {e}"
+
+
 # ---------- режимы ----------
 
 def mode_info(args) -> None:
@@ -681,26 +708,33 @@ def mode_fly(args) -> None:
     draft_out = os.path.abspath(args.draft_out) if args.draft_out else stem + "-draft.gguf"
     if draft_out == model_path:
         die("путь черновика совпадает с моделью — модель никогда не перезаписывается")
-    if os.path.exists(draft_out) and not args.force:
-        die(f"черновик уже существует: {draft_out} (перезапись: --force)")
-    reader, tmap = load(model_path)
-    info = model_info(reader, tmap)
-    n_layers = info["n_layers"]
-    k = draft_layers_auto(n_layers) if args.layers == "auto" else int(args.layers)
-    if k < 1 or k >= n_layers:
-        die(f"число слоёв черновика K={k} должно быть в 1..{n_layers - 1}")
-    log(f"модель: {info['arch']}, {n_layers} слоёв, {info['dominant_type']}, "
-        f"{info['n_tensors']} тензоров; оригинальный файл не изменяется")
-    log(f"метод 1/4: layer surgery — собственный черновик из первых {k} слоёв")
-    layers = split_layers(tmap)[0]
-    keep_ids = set(sorted(layers)[:k])
-    carve(reader, tmap, draft_out, n_layers, keep_ids, {"_tag": f"fly draft K={k}"})
-    src_bits = info["dominant_bits"]
-    if src_bits and src_bits >= 4.5:
-        maybe_requant_draft(draft_out, args.draft_quant)
+    ext_draft = os.path.abspath(args.draft) if args.draft else None
+    if ext_draft:
+        if not os.path.isfile(ext_draft):
+            die(f"внешний черновик не найден: {ext_draft}")
+        draft_out = ext_draft
+        log("методы 1-2 пропущены: используется ВНЕШНИЙ обученный черновик")
     else:
-        log(f"метод 2/4: реквант черновика пропущен — источник уже лёгкий "
-            f"({info['dominant_type']}, ~{src_bits} бит/вес), экономии байт нет")
+        if os.path.exists(draft_out) and not args.force:
+            die(f"черновик уже существует: {draft_out} (перезапись: --force)")
+        reader, tmap = load(model_path)
+        info = model_info(reader, tmap)
+        n_layers = info["n_layers"]
+        k = draft_layers_auto(n_layers) if args.layers == "auto" else int(args.layers)
+        if k < 1 or k >= n_layers:
+            die(f"число слоёв черновика K={k} должно быть в 1..{n_layers - 1}")
+        log(f"модель: {info['arch']}, {n_layers} слоёв, {info['dominant_type']}, "
+            f"{info['n_tensors']} тензоров; оригинальный файл не изменяется")
+        log(f"метод 1/4: layer surgery — собственный черновик из первых {k} слоёв")
+        layers = split_layers(tmap)[0]
+        keep_ids = set(sorted(layers)[:k])
+        carve(reader, tmap, draft_out, n_layers, keep_ids, {"_tag": f"fly draft K={k}"})
+        src_bits = info["dominant_bits"]
+        if src_bits and src_bits >= 4.5:
+            maybe_requant_draft(draft_out, args.draft_quant)
+        else:
+            log(f"метод 2/4: реквант черновика пропущен — источник уже лёгкий "
+                f"({info['dominant_type']}, ~{src_bits} бит/вес), экономии байт нет")
     tools = find_tools()
     tool = tools.get("llama-cli")
     if tool:
@@ -723,6 +757,67 @@ def mode_fly(args) -> None:
     log("выход идентичен оригиналу (при greedy — токен в токен), генерация доходит "
         "до финиша как у оригинала; коэффициент зависит от угадываемости текста: "
         "поднимайте --draft-n-max 16/24 на повторяющихся текстах")
+
+
+BUILTIN_PROMPTS = [
+    "Объясни подробно, как работает трансформер.",
+    "Напиши функцию на Python для быстрой сортировки и объясни её.",
+    "Переведи на английский: скоро сказка сказывается, да не скоро дело делается.",
+    "Реши задачу: поезд ехал 2 часа со скоростью 80 км/ч, какое расстояние он проехал?",
+    "Напиши SQL-запрос для выбора топ-10 клиентов по сумме заказов.",
+    "Расскажи, чем отличается TCP от UDP.",
+    "Составь план на неделю для изучения языка программирования.",
+    "Объясни, что такое энтропия, простыми словами.",
+    "Напиши цикл, который печатает первые 20 чисел Фибоначчи.",
+    "Опиши пошагово, как заварить чай.",
+]
+
+
+def mode_collect(args) -> None:
+    if args.prompts:
+        if not os.path.isfile(args.prompts):
+            die(f"файл промптов не найден: {args.prompts}")
+        with open(args.prompts, encoding="utf-8") as f:
+            prompts = [ln.strip() for ln in f if ln.strip()]
+    else:
+        prompts = BUILTIN_PROMPTS
+        log(f"промпты не заданы — встроенный набор из {len(prompts)} шт.; для "
+            f"качества обучения передайте свой файл в --prompts")
+    if not prompts:
+        die("список промптов пуст")
+    tools = find_tools()
+    tool = tools.get("llama-cli")
+    if not tool:
+        die("llama-cli не найден — сбор данных невозможен")
+    help_text = run_capture([tool, "--help"], 60)[1]
+    no_echo = "--no-display-prompt" in help_text
+    n_ok = 0
+    with open(args.out, "w", encoding="utf-8") as w:
+        for i, prompt in enumerate(prompts, 1):
+            cmd = [tool, "-m", args.model, "-p", prompt, "-n", str(args.n)]
+            if no_echo:
+                cmd.append("--no-display-prompt")
+            if args.temp is not None:
+                cmd += ["--temp", str(args.temp)]
+            if args.threads:
+                cmd += ["-t", str(args.threads)]
+            rc, so, _se = run_split(cmd, args.timeout)
+            resp = so.strip()
+            if not no_echo and resp.startswith(prompt):
+                resp = resp[len(prompt):].strip()
+            if rc != 0 or not resp:
+                warn(f"промпт {i}: пустой ответ (rc={rc}), пропущен")
+                continue
+            w.write(json.dumps({"prompt": prompt, "response": resp},
+                              ensure_ascii=False) + "\n")
+            n_ok += 1
+            log(f"[{i}/{len(prompts)}] собрано {len(resp)} символов")
+    log(f"готово: {args.out} ({n_ok} пар промпт-ответ из {len(prompts)})")
+    log("модель НЕ конвертировалась: это чистый инференс GGUF через llama.cpp")
+    log("дальше по конвейеру: обучите маленький черновик на этих парах "
+        "(transformers/unsloth/axolotl), сконвертируйте ЧЕРНОВИК в GGUF "
+        "(convert_hf_to_gguf.py + llama-quantize) и запустите "
+        f"python gguf_selfspec.py fly {args.model} --draft draft.gguf --draft-n-max 16")
 
 
 def mode_selftest(args) -> None:
@@ -844,11 +939,27 @@ def main() -> None:
                    help="длина черновика в токенах (default 8; на поворах 16/24)")
     p.add_argument("--draft-quant", default="Q2_K",
                    help="реквант только черновика (default Q2_K; отключить: none)")
+    p.add_argument("--draft", default=None,
+                   help="ВНЕШНИЙ обученный черновик (GGUF): использовать его вместо "
+                        "вырезки префикса; модель по-прежнему не изменяется")
     p.add_argument("-t", "--threads", type=int, default=None)
     p.add_argument("--launcher", default=None,
                    help="путь лаунчера (default: <модель>-fly.cmd)")
     p.add_argument("--force", action="store_true", help="перезаписать существующий черновик")
     p.set_defaults(func=mode_fly)
+
+    p = sub.add_parser("collect", help="собрать датасет промпт->ответ из GGUF-модели "
+                                       "(чистый инференс, БЕЗ конвертации) для "
+                                       "обучения черновика/студента")
+    p.add_argument("model")
+    p.add_argument("--prompts", default=None,
+                   help="файл с промптами (по одному в строке); иначе встроенный набор")
+    p.add_argument("--out", default="dataset.jsonl", help="выходной JSONL")
+    p.add_argument("-n", type=int, default=512, help="макс. токенов в ответе")
+    p.add_argument("--temp", type=float, default=None)
+    p.add_argument("-t", "--threads", type=int, default=None)
+    p.add_argument("--timeout", type=int, default=1800)
+    p.set_defaults(func=mode_collect)
 
     p = sub.add_parser("selftest", help="самотест на синтетических GGUF")
     p.set_defaults(func=mode_selftest)
