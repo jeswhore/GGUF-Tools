@@ -726,8 +726,11 @@ def mode_selftest(args) -> None:
 
     from gguf_selfspec import FakeTensor, add_raw
     from gguf import GGUFWriter, GGMLQuantizationType as Q
+    import gc
     import tempfile
-    with tempfile.TemporaryDirectory() as td:
+    td = tempfile.mkdtemp(prefix="gguf_blackbox_")
+    reader = tmap = r2 = t2 = r3 = t3 = r4 = t4 = orig = provider = r = None
+    try:
         src = os.path.join(td, "synth.gguf")
         w = GGUFWriter(src, "bbtest")
         w.add_key_value("bbtest.block_count", 4, GGUFValueType.UINT32)
@@ -812,7 +815,15 @@ def mode_selftest(args) -> None:
         check(classify(1, None, "", "", 10.0, True) == "BROKEN", "classify: BROKEN")
         check(classify(0, 10.0, "ab", "ab", 10.0, False) == "EQUIV",
               "classify: нечёткий режим при непрошедшем контроле")
-
+        for r in (reader, r2, r3, r4):
+            try:
+                r.close()
+            except Exception:
+                pass
+    finally:
+        reader = tmap = r2 = t2 = r3 = t3 = r4 = t4 = orig = provider = r = None
+        gc.collect()
+        shutil.rmtree(td, ignore_errors=True)
     if failures:
         die(f"selftest провален: {len(failures)} проверок: {failures}")
     log("SELFTEST: PASS")
