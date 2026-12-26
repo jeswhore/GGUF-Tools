@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;700;900&family=Inter:wght@300;400;500;700&display=swap" rel="stylesheet">
+  <style>
+    @page { size: 794px 1123px; margin: 0; }
+    :root {
+      --c-bg: #0a1628;      /* глубокий синий */
+      --c-accent: #4da8da;  /* светящееся синие линии */
+      --c-text: #e8f0f8;    /* холодный белый */
+      --c-muted: #7a9bb8;   /* сине-серый */
+      --c-glow: #2d7ab3;    /* средний синий (glow) */
+    }
+    html, body {
+      margin: 0; padding: 0;
+      width: 794px; height: 1123px;
+      background: var(--c-bg);
+      color: var(--c-text);
+      font-family: 'Inter', 'DejaVu Sans', sans-serif;
+    }
+    @media screen {
+      html { height: auto; display: flex; justify-content: center; min-height: 100vh; background: var(--c-bg); }
+      body { transform-origin: top center; scale: min(1, calc(100vw / 794), calc(100vh / 1123)); margin: 0 auto; box-shadow: 0 0 60px rgba(0,0,0,0.3); }
+    }
+    .cover { width: 794px; height: 1123px; position: relative; box-sizing: border-box; border: none; outline: none; box-shadow: none; }
+
+    /* Layer 1: фоновое свечение — единственный слой с overflow:hidden */
+    .layer-bg { position: absolute; inset: 0; overflow: hidden; z-index: 1; }
+    .glow-a {
+      position: absolute; left: 0; top: 0; width: 100%; height: 60%;
+      background: radial-gradient(circle at 18% 12%, rgba(45,122,179,0.08) 0%, rgba(45,122,179,0) 55%);
+    }
+    .glow-b {
+      position: absolute; left: 0; bottom: 0; width: 100%; height: 60%;
+      background: radial-gradient(circle at 85% 88%, rgba(45,122,179,0.07) 0%, rgba(45,122,179,0) 55%);
+    }
+
+    /* Layer 2: светящаяся рамка */
+    .layer-frame { position: absolute; inset: 0; z-index: 2; }
+    .frame {
+      position: absolute;
+      left: 60px; right: 60px; top: 80px; bottom: 80px;
+      border: 2px solid var(--c-accent);
+    }
+
+    /* Layer 3: контент */
+    .layer-content { position: absolute; inset: 0; z-index: 3; }
+    .kicker {
+      position: absolute; left: 100px; top: 135px;
+      font-size: 11pt; font-weight: 300;
+      color: var(--c-accent);
+      letter-spacing: 5px; text-transform: uppercase;
+      max-width: 600px;
+    }
+    .title {
+      position: absolute; left: 100px; top: 236px;
+      font-family: 'Playfair Display', 'DejaVu Serif', serif;
+      font-size: 42pt; font-weight: 900; line-height: 1.15;
+      color: var(--c-text);
+      text-shadow: 0 0 24px rgba(45,122,179,0.35);
+      max-width: 600px;
+    }
+    .summary {
+      position: absolute; left: 100px; top: 505px;
+      font-size: 15px; line-height: 1.7;
+      color: var(--c-muted);
+      max-width: 520px;
+    }
+    .org {
+      position: absolute; left: 100px; top: 719px;
+      font-size: 17px; font-weight: 500;
+      color: var(--c-text);
+      max-width: 560px;
+    }
+    .org-sub {
+      position: absolute; left: 100px; top: 756px;
+      font-size: 12.5px; font-weight: 400;
+      color: var(--c-muted);
+      max-width: 560px;
+    }
+    .date {
+      position: absolute; left: 100px; top: 962px;
+      font-size: 10pt; font-weight: 400;
+      color: var(--c-muted);
+      letter-spacing: 3px; text-transform: uppercase;
+      max-width: 600px;
+    }
+  </style>
+</head>
+<body>
+  <div class="cover">
+    <div class="layer-bg">
+      <div class="glow-a"></div>
+      <div class="glow-b"></div>
+    </div>
+    <div class="layer-frame">
+      <div class="frame"></div>
+    </div>
+    <div class="layer-content">
+      <div class="kicker">Исследование · Квантизация и инференс LLM</div>
+      <div class="title">Ускорение<br>инференса после<br>квантизации</div>
+      <div class="summary">Как четыре бита веса вместо шестнадцати превращаются в ускорение
+        генерации: методы GPTQ и AWQ, смешанные ядра Marlin (Ampere) и Machete
+        (Hopper), подтверждённые показатели ускорения и практика подключения
+        в стеке vLLM.</div>
+      <div class="org">Аналитический отчёт для ML-инженеров</div>
+      <div class="org-sub">W4A16 · decode до 3,87× · end-to-end до 2,8× · +42% от Machete на H100</div>
+      <div class="date">14 декабря 2026 · GPTQ · AWQ · Marlin · Machete</div>
+    </div>
+  </div>
+</body>
+</html>
