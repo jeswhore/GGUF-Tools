@@ -20,32 +20,36 @@ GGUF-модели ЧИСТОЙ байтовой хирургией файла �
 speculative decoding, где ОРИГИНАЛ остаётся нетронутым (полный размер, полное
 качество), а скорость добавляется runtime через дешёвый черновик.
 
-Два режима:
-  draft    — ВСПОМОГАТЕЛЬНЫЙ черновик из первых K слоёв; оригинальный файл НЕ
-             изменяется и запускается как есть. Черновик нельзя запускать через
-             -m (он намеренно поверхностный); запуск только через -md вместе с
-             оригиналом: выход ИДЕНТИЧЕН оригиналу (lossless), на повторяющихся/
-             структурных текстах типично x1.5-x2.5; коэффициент меряет bench;
+Продукт fly — 4 способа одновременно, мышление модели не меняется:
+  1) layer surgery: из модели вырезается её СОБСТВЕННЫЙ черновик (первые K
+     слоёв, байты байт-в-байт); оригинальный файл не изменяется;
+  2) реквант ТОЛЬКО черновика: на ответы не влияет (каждый токен черновика
+     проверяется оригиналом); пропускается, если источник уже лёгкий;
+  3) спекуляция draft-simple: оригинал проверяет токены черновика — выход
+     ИДЕНТИЧЕН оригиналу (lossless), типично x1.5-x2.5 на угадываемых текстах;
+  4) ngram-mod в том же запуске (+ flash-attention): повторы текста угадываются
+     без черновика.
+  Запуск: одна команда из <модель>-fly.cmd. Черновик через -m запускать НЕЛЬЗЯ.
+
+Прочие режимы:
+  draft    — только вырезка черновика + печать команды с -md;
   truncate — автономная модель из K = L/2 слоёв: ~x2 гарантированно (физика
              памяти), но это ДРУГАЯ, более поверхностная сеть — ценой качества.
 
 Режимы:
   info      диагностика: архитектура, слои, доминирующий квант, MoE, рекомендованные K
+  fly       ПРОДУКТ: конвейер из 4 способов (см. выше)
   draft     вырезать draft GGUF + напечатать готовую команду запуска с -md
   truncate  вырезать быстрый автономный GGUF (~x2, ценой качества)
-  bench     замерить tok/s: baseline против speculative decoding, дать коэффициент
-  speedup   авто-подбор рантайм-конфига (ngram-mod, flash-attn, draft-пара) на
-            НЕизменённом файле: байты, размер и качество модели остаются прежними,
-            растёт только tok/s
   selftest  самотест на синтетических GGUF (dense F32 + квантованные + MoE)
 
 Требования: pip install gguf numpy
 Примеры:
+  python gguf_selfspec.py fly model.gguf
+  python gguf_selfspec.py fly model.gguf --draft-n-max 16
   python gguf_selfspec.py info model.gguf
-  python gguf_selfspec.py draft model.gguf -o model-draft.gguf
   python gguf_selfspec.py draft model.gguf -o model-draft.gguf --layers 6 --cmd-file run.cmd
   python gguf_selfspec.py truncate model.gguf -o model-fast.gguf
-  python gguf_selfspec.py bench model.gguf model-draft.gguf -n 128
   python gguf_selfspec.py selftest
 """
 from __future__ import annotations
@@ -259,8 +263,10 @@ def copy_metadata(reader: GGUFReader, writer: GGUFWriter,
                 writer.add_key_value(name, val, f.types[0])
         except Exception:
             failed.append(name)
-    for name, (val, vtype) in overrides.items():
-        writer.add_key_value(name, val, vtype)
+    for name, ov in overrides.items():
+        val, vtype = ov[0], ov[1]
+        sub = ov[2] if len(ov) > 2 else None
+        writer.add_key_value(name, val, vtype, sub_type=sub)
     return failed
 
 
@@ -368,6 +374,29 @@ def find_tools() -> Dict[str, Optional[str]]:
     return out
 
 
+def find_quantize() -> Optional[str]:
+    name = "llama-quantize.exe" if os.name == "nt" else "llama-quantize"
+    w = shutil.which(name)
+    if w:
+        return w
+    if WINGET_DIR.is_dir():
+        for pkg in sorted(WINGET_DIR.glob("ggml.llamacpp*")):
+            for c in (pkg / name, pkg / "bin" / name, pkg / "build" / "bin" / name):
+                try:
+                    if c.is_file():
+                        return str(c)
+                except OSError:
+                    pass
+    for c in (SYSTEM_LLAMA / "build" / "bin" / "Release" / name,
+              SYSTEM_LLAMA / "build" / "bin" / name):
+        try:
+            if c.is_file():
+                return str(c)
+        except OSError:
+            pass
+    return None
+
+
 def probe_flags(help_text: str) -> Dict[str, Optional[str]]:
     def pick(cands: List[str]) -> Optional[str]:
         for c in cands:
@@ -431,11 +460,6 @@ def run_capture(cmd: List[str], timeout: int) -> Tuple[int, str]:
         return 127, f"не удалось запустить: {e}"
 
 
-def parse_tps(text: str) -> Optional[float]:
-    m = re.findall(r"([\d.]+)\s+tokens per second", text)
-    return float(m[-1]) if m else None
-
-
 # ---------- режимы ----------
 
 def mode_info(args) -> None:
@@ -494,6 +518,31 @@ def mode_carve(args, kind: str) -> None:
         warn("черновик НЕ запускается автономно через -m: это поверхностный черновик. "
              "Запуск только через -md вместе с оригиналом; оригинальный файл не изменяется "
              "и остаётся полным по размеру и качеству.")
+        log("почему не бред: в паре черновик лишь ПРЕДЛАГАЕТ токены, целевая модель "
+            "ПРОВЕРЯЕТ каждый; текст ответа равен тексту оригинала (при greedy — токен "
+            "в токен). Бред появлялся только от запуска черновика отдельно через -m.")
+        if args.draft_quant:
+            qz = find_quantize()
+            if not qz:
+                warn("llama-quantize не найден — реквант черновика пропущен")
+            else:
+                tmp = args.output + ".requant.tmp"
+                qcmd = [qz, "--allow-requantize", "-t", str(os.cpu_count() or 4),
+                        args.output, tmp, args.draft_quant.upper()]
+                log(f"реквант САМОГО черновика в {args.draft_quant.upper()} "
+                    f"(качество ответов не затрагивает: черновик проверяется целевой "
+                    f"моделью; удешевляет только черновик): {fmt_cmd(qcmd)}")
+                rc, out = run_capture(qcmd, 3600)
+                if rc == 0 and os.path.isfile(tmp):
+                    os.replace(tmp, args.output)
+                    log(f"черновик реквантован: {fmt_size(os.path.getsize(args.output))} "
+                        f"(оригинал и его размер не изменились)")
+                else:
+                    warn(f"реквант черновика не удался (rc={rc}); оставлен исходный черновик")
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
         tools = find_tools()
         tool = tools.get("llama-cli")
         lines: List[str] = []
@@ -520,101 +569,8 @@ def mode_carve(args, kind: str) -> None:
         if args.cmd_file:
             Path(args.cmd_file).write_text("\n".join(lines) + "\n", encoding="utf-8")
             log(f"команды записаны в {args.cmd_file}")
-        log("замер коэффициента: python gguf_selfspec.py bench "
-            f"{args.model} {args.output}")
-
-
-def mode_bench(args) -> None:
-    tools = find_tools()
-    tool = tools.get("llama-cli")
-    if not tool:
-        die("llama-cli не найден (WinGet ggml.llamacpp или C:\\Windows\\System32\\llama.cpp); "
-            "bench невозможен — запускайте вручную командой из вывода режима draft")
-    if not os.path.isfile(args.target) or not os.path.isfile(args.draft):
-        die("не найдены target или draft файл")
-    help_text = run_capture([tool, "--help"], 60)[1]
-    flags = probe_flags(help_text)
-    base = [tool, "-m", args.target, "-p", args.prompt, "-n", str(args.n)]
-    if args.threads:
-        base += ["-t", str(args.threads)]
-    log(f"baseline: {fmt_cmd(base)}")
-    rc, out = run_capture(base, args.timeout)
-    tps0 = parse_tps(out)
-    if tps0 is None:
-        die(f"baseline не дал tok/s (rc={rc}):\n{out[-1500:]}")
-    spec = build_spec_cmd(tool, args.target, args.draft, flags,
-                          args.draft_n_max, max(1, args.draft_n_max // 4), 0.0, args.threads)
-    spec += ["-p", args.prompt, "-n", str(args.n)]
-    log(f"spec    : {fmt_cmd(spec)}")
-    rc, out2 = run_capture(spec, args.timeout)
-    tps1 = parse_tps(out2)
-    if tps1 is None:
-        die(f"speculative-прогон не дал tok/s (rc={rc}):\n{out2[-1500:]}")
-    ratio = tps1 / tps0
-    log(f"baseline tok/s: {tps0:.2f}")
-    log(f"spec     tok/s: {tps1:.2f}")
-    log(f"коэффициент   : x{ratio:.2f}")
-    if ratio >= 1.9:
-        log("цель ~x2 достигнута")
-    elif ratio >= 1.3:
-        log("частичный прирост: попробуйте --draft-n-max 4/16 или ngram-mod команду из режима draft")
-    else:
-        log("прироста нет: на таком тексте черновик редко угадывает; "
-            "попробуйте --spec-type ngram-mod или другой промпт (код/повторы)")
-
-
-def mode_speedup(args) -> None:
-    tools = find_tools()
-    tool = tools.get("llama-cli")
-    if not tool:
-        die("llama-cli не найден; speedup невозможен")
-    if not os.path.isfile(args.model):
-        die(f"файл не найден: {args.model}")
-    help_text = run_capture([tool, "--help"], 60)[1]
-    flags = probe_flags(help_text)
-    base = [tool, "-m", args.model, "-p", args.prompt, "-n", str(args.n)]
-    if args.threads:
-        base += ["-t", str(args.threads)]
-    configs: List[Tuple[str, List[str]]] = [("baseline", base)]
-    if flags.get("type"):
-        ng = build_ngram_cmd(tool, args.model, flags, 24, 16, 32, args.threads)
-        ng += ["-p", args.prompt, "-n", str(args.n)]
-        configs.append(("ngram-mod", ng))
-        if "-fa" in help_text or "--flash-attn" in help_text:
-            configs.append(("ngram-mod + flash-attn", ng + ["-fa", "on"]))
-    if args.draft and os.path.isfile(args.draft):
-        for nmax in (8, 16):
-            sp = build_spec_cmd(tool, args.model, args.draft, flags, nmax,
-                                max(1, nmax // 4), 0.0, args.threads)
-            sp += ["-p", args.prompt, "-n", str(args.n)]
-            configs.append((f"draft n-max={nmax}", sp))
-    elif args.draft:
-        warn(f"draft-файл не найден: {args.draft} — пары пропущены")
-    log("байты модели не изменяются: подбирается только рантайм-конфигурация "
-        "(размер и качество модели остаются прежними)")
-    results: List[Tuple[str, float, List[str]]] = []
-    for name, cmd in configs:
-        log(f"прогон '{name}': {fmt_cmd(cmd)}")
-        rc, out = run_capture(cmd, args.timeout)
-        tps = parse_tps(out)
-        if tps is None:
-            warn(f"'{name}' не дал tok/s (rc={rc}), пропущен")
-            continue
-        results.append((name, tps, cmd))
-        log(f"  '{name}': {tps:.2f} tok/s")
-    if not results:
-        die("ни одна конфигурация не дала tok/s")
-    best = max(results, key=lambda r: r[1])
-    ratio = best[1] / results[0][1]
-    log(f"лучшая конфигурация: '{best[0]}' — {best[1]:.2f} tok/s "
-        f"(baseline {results[0][1]:.2f} tok/s, коэффициент x{ratio:.2f})")
-    log("команда: " + fmt_cmd(best[2]))
-    if args.out:
-        Path(args.out).write_text(fmt_cmd(best[2]) + "\n", encoding="utf-8")
-        log(f"команда сохранена в {args.out}")
-    if ratio < 1.3:
-        log("прироста нет: на таком промпте speculation не угадывает; "
-            "повторите на коде/повторяющемся тексте или увеличьте -n")
+        log("сравнение tok/s вручную: прогоните llama-cli -m <оригинал> и пару "
+            "с -md на одном промпте и сравните строки 'tokens per second'")
 
 
 class FakeTensor:
@@ -629,6 +585,7 @@ def build_synth_gguf(path: str, n_layers: int) -> None:
     writer = GGUFWriter(path, "testarch")
     writer.add_key_value("testarch.block_count", n_layers, GGUFValueType.UINT32)
     writer.add_key_value("testarch.embedding_length", 128, GGUFValueType.UINT32)
+    writer.add_key_value("testarch.expert_used_count", 4, GGUFValueType.UINT32)
     writer.add_key_value("tokenizer.ggml.tokens", ["а", "б", "в"],
                          GGUFValueType.ARRAY, sub_type=GGUFValueType.STRING)
     writer.add_key_value("testarch.attention.layer_arr", list(range(n_layers)),
@@ -660,6 +617,112 @@ def build_synth_gguf(path: str, n_layers: int) -> None:
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
+
+
+def maybe_requant_draft(draft_path: str, draft_quant: Optional[str]) -> None:
+    if not draft_quant or draft_quant.lower() in ("none", "off"):
+        return
+    qz = find_quantize()
+    if not qz:
+        warn("llama-quantize не найден — реквант черновика пропущен")
+        return
+    tmp = draft_path + ".requant.tmp"
+    qcmd = [qz, "--allow-requantize", "-t", str(os.cpu_count() or 4),
+            draft_path, tmp, draft_quant.upper()]
+    log(f"метод 2/4: реквант ТОЛЬКО черновика в {draft_quant.upper()} — на качество "
+        f"ответов не влияет: каждый токен черновика проверяется оригиналом")
+    rc, out = run_capture(qcmd, 3600)
+    if rc == 0 and os.path.isfile(tmp):
+        os.replace(tmp, draft_path)
+        log(f"черновик удешевлён: {fmt_size(os.path.getsize(draft_path))}")
+    else:
+        warn(f"реквант черновика не удался (rc={rc}); оставлен исходный черновик")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def build_fly_cmd(tool: str, target: str, draft: str, help_text: str,
+                  nmax: int, threads: Optional[int]) -> List[str]:
+    flags = probe_flags(help_text)
+    cmd = [tool, "-m", target, "-md", draft]
+    spec_types: List[str] = []
+    if flags.get("type"):
+        spec_types.append("draft-simple")
+        if "ngram-mod" in help_text:
+            spec_types.append("ngram-mod")
+        cmd += ["--spec-type", ",".join(spec_types)]
+    if flags.get("max"):
+        cmd += [flags["max"], str(nmax)]
+    if flags.get("min"):
+        cmd += [flags["min"], str(max(1, nmax // 4))]
+    if flags.get("pmin"):
+        cmd += [flags["pmin"], "0.0"]
+    if "ngram-mod" in spec_types:
+        if flags.get("ngram_match"):
+            cmd += [flags["ngram_match"], "24"]
+        if flags.get("ngram_min"):
+            cmd += [flags["ngram_min"], "16"]
+        if flags.get("ngram_max"):
+            cmd += [flags["ngram_max"], "32"]
+    if "-fa" in help_text or "--flash-attn" in help_text:
+        cmd += ["-fa", "on"]
+    if threads:
+        cmd += ["-t", str(threads)]
+    return cmd
+
+
+def mode_fly(args) -> None:
+    model_path = os.path.abspath(args.model)
+    if not os.path.isfile(model_path):
+        die(f"файл не найден: {model_path}")
+    stem = str(Path(model_path).with_suffix(""))
+    draft_out = os.path.abspath(args.draft_out) if args.draft_out else stem + "-draft.gguf"
+    if draft_out == model_path:
+        die("путь черновика совпадает с моделью — модель никогда не перезаписывается")
+    if os.path.exists(draft_out) and not args.force:
+        die(f"черновик уже существует: {draft_out} (перезапись: --force)")
+    reader, tmap = load(model_path)
+    info = model_info(reader, tmap)
+    n_layers = info["n_layers"]
+    k = draft_layers_auto(n_layers) if args.layers == "auto" else int(args.layers)
+    if k < 1 or k >= n_layers:
+        die(f"число слоёв черновика K={k} должно быть в 1..{n_layers - 1}")
+    log(f"модель: {info['arch']}, {n_layers} слоёв, {info['dominant_type']}, "
+        f"{info['n_tensors']} тензоров; оригинальный файл не изменяется")
+    log(f"метод 1/4: layer surgery — собственный черновик из первых {k} слоёв")
+    layers = split_layers(tmap)[0]
+    keep_ids = set(sorted(layers)[:k])
+    carve(reader, tmap, draft_out, n_layers, keep_ids, {"_tag": f"fly draft K={k}"})
+    src_bits = info["dominant_bits"]
+    if src_bits and src_bits >= 4.5:
+        maybe_requant_draft(draft_out, args.draft_quant)
+    else:
+        log(f"метод 2/4: реквант черновика пропущен — источник уже лёгкий "
+            f"({info['dominant_type']}, ~{src_bits} бит/вес), экономии байт нет")
+    tools = find_tools()
+    tool = tools.get("llama-cli")
+    if tool:
+        help_text = run_capture([tool, "--help"], 60)[1]
+        cmd = build_fly_cmd(tool, model_path, draft_out, help_text,
+                            args.draft_n_max, args.threads)
+        line = fmt_cmd(cmd)
+        launcher = os.path.abspath(args.launcher) if args.launcher else stem + "-fly.cmd"
+        Path(launcher).write_text(line + "\n", encoding="utf-8")
+        log("метод 3/4: спекуляция draft-simple поверх нетронутого оригинала")
+        log("метод 4/4: ngram-mod в том же запуске (повторы) + flash-attention")
+        log(f"продукт: {launcher}")
+        log(f"запуск одной командой:\n  {line}")
+    else:
+        warn("llama-cli не найден — печатный шаблон запуска:")
+        log(f'  llama-cli -m "{model_path}" -md "{draft_out}" '
+            f'--spec-type draft-simple,ngram-mod --spec-draft-n-max {args.draft_n_max}')
+    warn("черновик НИКОГДА не запускайте через -m — он вспомогательный; моделью "
+         "остаётся оригинальный файл, он не изменён")
+    log("выход идентичен оригиналу (при greedy — токен в токен), генерация доходит "
+        "до финиша как у оригинала; коэффициент зависит от угадываемости текста: "
+        "поднимайте --draft-n-max 16/24 на повторяющихся текстах")
 
 
 def mode_selftest(args) -> None:
@@ -713,6 +776,18 @@ def mode_selftest(args) -> None:
         tools = find_tools()
         check(all(v is None or os.path.isfile(v) for v in tools.values()),
               "tools: пути к llama.cpp валидны")
+
+        fly_cmd = build_fly_cmd("llama-cli", "t.gguf", "d.gguf",
+                                "--spec-type x ngram-mod --spec-draft-n-max N "
+                                "--spec-ngram-mod-n-match M --spec-ngram-mod-n-min m "
+                                "--spec-ngram-mod-n-max X -fa", 8, None)
+        check("--spec-type" in fly_cmd and "draft-simple,ngram-mod" in fly_cmd
+              and "-fa" in fly_cmd and "--spec-ngram-mod-n-match" in fly_cmd,
+              "fly: команда собирает 4 метода (draft-simple + ngram-mod + fa)")
+        fly_old = build_fly_cmd("llama-cli", "t.gguf", "d.gguf",
+                                "--draft-max M --draft-min m --draft-p-min p", 8, None)
+        check("--draft-max" in fly_old and "-md" in fly_old,
+              "fly: на старых сборках команда собирается со старыми флагами")
         flags = probe_flags("--spec-draft-n-max N --spec-type t --draft-max M")
         check(flags["max"] == "--spec-draft-n-max" and flags["type"] == "--spec-type",
               "flags: probe выбирает новые --spec-* имена")
@@ -743,6 +818,10 @@ def main() -> None:
                    help="число слоёв черновика: auto или целое (auto = L//6, 2..8)")
     p.add_argument("--draft-n-max", type=int, default=8,
                    help="длина черновика в токенах для команды запуска (default 8)")
+    p.add_argument("--draft-quant", default=None,
+                   help="реквант САМОГО черновика (напр. Q2_K): качество ответов не "
+                        "затрагивает (черновик проверяется целевой моделью), удешевляет "
+                        "только черновик и поднимает коэффициент пары")
     p.add_argument("--cmd-file", default=None, help="записать готовые команды в файл")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=mode_carve)
@@ -754,26 +833,22 @@ def main() -> None:
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=mode_carve)
 
-    p = sub.add_parser("bench", help="замер tok/s baseline против speculative decoding")
-    p.add_argument("target")
-    p.add_argument("draft")
-    p.add_argument("-n", type=int, default=128)
-    p.add_argument("-p", "--prompt", default="Расскажи подробно, как устроен транзформер.")
-    p.add_argument("-t", "--threads", type=int, default=None)
-    p.add_argument("--draft-n-max", type=int, default=8)
-    p.add_argument("--timeout", type=int, default=900)
-    p.set_defaults(func=mode_bench)
-
-    p = sub.add_parser("speedup", help="авто-подбор рантайм-конфига на НЕизменённом файле "
-                                       "(те же размер и качество, только tok/s)")
+    p = sub.add_parser("fly", help="ПРОДУКТ: 4 способа разом (layer-surgery черновик + "
+                                   "реквант черновика + draft-simple + ngram-mod); "
+                                   "оригинал не меняется, мышление идентично")
     p.add_argument("model")
-    p.add_argument("-n", type=int, default=128)
-    p.add_argument("-p", "--prompt", default="Расскажи подробно, как устроен транзформер.")
+    p.add_argument("--draft-out", default=None,
+                   help="путь черновика (default: <модель>-draft.gguf)")
+    p.add_argument("--layers", default="auto", help="слои черновика: auto или число")
+    p.add_argument("--draft-n-max", type=int, default=8,
+                   help="длина черновика в токенах (default 8; на поворах 16/24)")
+    p.add_argument("--draft-quant", default="Q2_K",
+                   help="реквант только черновика (default Q2_K; отключить: none)")
     p.add_argument("-t", "--threads", type=int, default=None)
-    p.add_argument("--draft", default=None, help="путь к draft.gguf для парных прогонов")
-    p.add_argument("--timeout", type=int, default=900)
-    p.add_argument("-o", "--out", default=None, help="сохранить лучшую команду в файл")
-    p.set_defaults(func=mode_speedup)
+    p.add_argument("--launcher", default=None,
+                   help="путь лаунчера (default: <модель>-fly.cmd)")
+    p.add_argument("--force", action="store_true", help="перезаписать существующий черновик")
+    p.set_defaults(func=mode_fly)
 
     p = sub.add_parser("selftest", help="самотест на синтетических GGUF")
     p.set_defaults(func=mode_selftest)
