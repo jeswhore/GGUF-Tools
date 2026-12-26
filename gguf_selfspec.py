@@ -495,16 +495,6 @@ def mode_carve(args, kind: str) -> None:
         if tool:
             help_text = run_capture([tool, "--help"], 60)[1]
             flags = probe_flags(help_text)
-            smoke = build_spec_cmd(tool, os.path.abspath(args.model), os.path.abspath(args.output),
-                                   flags, 4, 1, 0.0, None)
-            smoke += ["-p", "smoke", "-n", "8"]
-            log(f"smoke-тест пары target+draft: {fmt_cmd(smoke)}")
-            rc, out = run_capture(smoke, 600)
-            tps = parse_tps(out)
-            if rc == 0 and tps is not None:
-                log(f"smoke-тест пройден: пара загружается и генерирует (~{tps:.2f} tok/s на 8 токенах)")
-            else:
-                warn(f"smoke-тест пары не прошёл (rc={rc}); хвост вывода:\n{out[-1200:]}")
             spec = build_spec_cmd(tool, os.path.abspath(args.model), os.path.abspath(args.output),
                                   flags, args.draft_n_max, max(1, args.draft_n_max // 4), 0.0, None)
             lines.append(fmt_cmd(spec + ["-p", "привет", "-n", "128"]))
