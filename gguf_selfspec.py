@@ -13,14 +13,21 @@ GGUF-модели ЧИСТОЙ байтовой хирургией файла �
 (dense/MoE/Gemma/Qwen/DeepSeek...), любой разрядности и GGUF v2/v3: содержимое
 весов никогда не интерпретируется, а значит не может «сломаться».
 
-Два пути к ~x2 tok/s:
-  truncate — автономная модель из K = L/2 слоёв: байт на токен уменьшается вдвое,
-             ускорение ~x2 гарантированно (физика памяти), но качество деградирует;
-  draft    — черновик из первых K слоёв + speculative decoding против оригинала
-             (llama.cpp -md): распределение выхода ИДЕНТИЧНО целевой модели
-             (lossless по построению), ускорение даёт дешёвый черновик;
-             на повторяющихся/структурных текстах Typично x1.5-x2.5, точный
-             коэффициент измеряет режим bench.
+ФИЗИКА (почему именно так): одинаковые веса и одинаковый размер на одном
+бэкенде = одинаковый tok/s; file-encoded runtime-ручек скорости в llama.cpp нет.
+Любая правка ФАЙЛА, повышающая tok/s, уменьшает байт/работу на токен (размер или
+разрядность), т.е. меняет сеть. Lossless-множитель ~x2 существует только один:
+speculative decoding, где ОРИГИНАЛ остаётся нетронутым (полный размер, полное
+качество), а скорость добавляется runtime через дешёвый черновик.
+
+Два режима:
+  draft    — ВСПОМОГАТЕЛЬНЫЙ черновик из первых K слоёв; оригинальный файл НЕ
+             изменяется и запускается как есть. Черновик нельзя запускать через
+             -m (он намеренно поверхностный); запуск только через -md вместе с
+             оригиналом: выход ИДЕНТИЧЕН оригиналу (lossless), на повторяющихся/
+             структурных текстах типично x1.5-x2.5; коэффициент меряет bench;
+  truncate — автономная модель из K = L/2 слоёв: ~x2 гарантированно (физика
+             памяти), но это ДРУГАЯ, более поверхностная сеть — ценой качества.
 
 Режимы:
   info      диагностика: архитектура, слои, доминирующий квант, MoE, рекомендованные K
@@ -64,6 +71,7 @@ SYSTEM_LLAMA = Path(r"C:\Windows\System32\llama.cpp")
 BLK_RE = re.compile(r"^(?:blk|layers|h)\.(\d+)\.(.+)$")
 BC_RE = re.compile(r"^(.+)\.block_count$")
 DROP_NONBLOCK_RE = re.compile(r"(?:^|\.)(?:mtp|nextn)(?:\.|$)")
+LAYER_IDS_RE = re.compile(r"(?:layer_ids|layers)$")
 
 GGML_TYPE_NAMES = {
     0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1",
@@ -223,7 +231,9 @@ def add_raw(writer: GGUFWriter, name: str, t) -> None:
 
 
 def copy_metadata(reader: GGUFReader, writer: GGUFWriter,
-                  overrides: Dict[str, Tuple[object, GGUFValueType]]) -> List[str]:
+                  overrides: Dict[str, Tuple[object, GGUFValueType]],
+                  slice_map: Optional[Dict[str, int]] = None,
+                  filt_map: Optional[Dict[str, int]] = None) -> List[str]:
     failed: List[str] = []
     for name, f in reader.fields.items():
         if name in overrides or name.startswith("GGUF.") or name == "general.architecture":
@@ -237,6 +247,10 @@ def copy_metadata(reader: GGUFReader, writer: GGUFWriter,
             continue
         try:
             if f.types[0] == GGUFValueType.ARRAY and len(f.types) > 1:
+                if slice_map and name in slice_map and isinstance(val, list):
+                    val = val[:slice_map[name]]
+                if filt_map and name in filt_map and isinstance(val, list):
+                    val = [v for v in val if isinstance(v, int) and v < filt_map[name]]
                 writer.add_key_value(name, val, f.types[0], sub_type=f.types[1])
             else:
                 writer.add_key_value(name, val, f.types[0])
@@ -277,8 +291,33 @@ def carve(reader: GGUFReader, tmap: Dict[str, object], path: str,
     if name_old is not None:
         overrides["general.name"] = (f"{name_old} [{overrides_extra.get('_tag', 'carve')}]",
                                      GGUFValueType.STRING)
+    slice_map: Dict[str, int] = {}
+    filt_map: Dict[str, int] = {}
+    for name, f in reader.fields.items():
+        if name.startswith("GGUF.") or name.startswith("tokenizer."):
+            continue
+        try:
+            if f.types[0] != GGUFValueType.ARRAY or len(f.types) < 2:
+                continue
+            val = f.contents()
+            if not isinstance(val, list) or not val:
+                continue
+            if len(val) == n_layers:
+                slice_map[name] = len(keep_ids)
+            elif (all(isinstance(v, int) for v in val) and max(val) < n_layers
+                  and LAYER_IDS_RE.search(name)):
+                filt_map[name] = len(keep_ids)
+        except Exception:
+            continue
+    if slice_map:
+        log(f"послойные массивы метаданных урезаются до {len(keep_ids)}: "
+            f"{', '.join(sorted(slice_map)[:6])}{'...' if len(slice_map) > 6 else ''}")
+    if filt_map:
+        log(f"массивы id слоёв фильтруются по K: {', '.join(sorted(filt_map)[:6])}")
     writer = GGUFWriter(path, arch)
-    failed = copy_metadata(reader, writer, {k: v for k, v in overrides.items() if not k.startswith("_")})
+    failed = copy_metadata(reader, writer,
+                           {k: v for k, v in overrides.items() if not k.startswith("_")},
+                           slice_map, filt_map)
     if "tokenizer.ggml.tokens" in failed:
         die("не скопировано критическое поле метаданных tokenizer.ggml.tokens")
     for name in kept:
@@ -447,12 +486,25 @@ def mode_carve(args, kind: str) -> None:
     overrides_extra: Dict[str, Tuple[object, GGUFValueType]] = {"_tag": tag}
     carve(reader, tmap, args.output, n_layers, keep_ids, overrides_extra)
     if kind == "draft":
+        warn("черновик НЕ запускается автономно через -m: это поверхностный черновик. "
+             "Запуск только через -md вместе с оригиналом; оригинальный файл не изменяется "
+             "и остаётся полным по размеру и качеству.")
         tools = find_tools()
         tool = tools.get("llama-cli")
         lines: List[str] = []
         if tool:
             help_text = run_capture([tool, "--help"], 60)[1]
             flags = probe_flags(help_text)
+            smoke = build_spec_cmd(tool, os.path.abspath(args.model), os.path.abspath(args.output),
+                                   flags, 4, 1, 0.0, None)
+            smoke += ["-p", "smoke", "-n", "8"]
+            log(f"smoke-тест пары target+draft: {fmt_cmd(smoke)}")
+            rc, out = run_capture(smoke, 600)
+            tps = parse_tps(out)
+            if rc == 0 and tps is not None:
+                log(f"smoke-тест пройден: пара загружается и генерирует (~{tps:.2f} tok/s на 8 токенах)")
+            else:
+                warn(f"smoke-тест пары не прошёл (rc={rc}); хвост вывода:\n{out[-1200:]}")
             spec = build_spec_cmd(tool, os.path.abspath(args.model), os.path.abspath(args.output),
                                   flags, args.draft_n_max, max(1, args.draft_n_max // 4), 0.0, None)
             lines.append(fmt_cmd(spec + ["-p", "привет", "-n", "128"]))
@@ -530,6 +582,10 @@ def build_synth_gguf(path: str, n_layers: int) -> None:
     writer.add_key_value("testarch.embedding_length", 128, GGUFValueType.UINT32)
     writer.add_key_value("tokenizer.ggml.tokens", ["а", "б", "в"],
                          GGUFValueType.ARRAY, sub_type=GGUFValueType.STRING)
+    writer.add_key_value("testarch.attention.layer_arr", list(range(n_layers)),
+                         GGUFValueType.ARRAY, sub_type=GGUFValueType.UINT32)
+    writer.add_key_value("testarch.full_attention_layer_ids", [0, 2, 4],
+                         GGUFValueType.ARRAY, sub_type=GGUFValueType.UINT32)
     add_raw(writer, "token_embd.weight",
             FakeTensor((128, 64), np.arange(128 * 64, dtype=np.float32), Q.F32))
     add_raw(writer, "output_norm.weight",
@@ -594,6 +650,10 @@ def mode_selftest(args) -> None:
                if np.ascontiguousarray(t2[n].data).tobytes() != orig_bytes[n]]
         check(not bad, f"draft: байтовая идентичность ({len(expected)} тензоров, bad={bad[:3]})")
         check(kv(r2, "tokenizer.ggml.tokens") == ["а", "б", "в"], "draft: токенизатор скопирован")
+        check(kv(r2, "testarch.attention.layer_arr") == [0, 1, 2],
+              "draft: послойный массив метаданных урезан до K")
+        check(kv(r2, "testarch.full_attention_layer_ids") == [0, 2],
+              "draft: массив id слоёв отфильтрован по K")
 
         out2 = os.path.join(td, "trunc.gguf")
         carve(reader, tmap, out2, 6, set(range(3)), {"_tag": "selftest-trunc"})
