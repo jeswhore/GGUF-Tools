@@ -344,7 +344,7 @@ def enc_value(buf: bytearray, vt, val, sub=None) -> None:
         buf += struct.pack("<" + VT_FMT[vt], int(val))
 
 
-def add_kv(kv_blob: bytearray, name: str, vt, val, sub=None, counter: List[int]) -> None:
+def add_kv(kv_blob: bytearray, name: str, vt, val, sub, counter: List[int]) -> None:
     entry = bytearray()
     write_str(entry, name)
     entry += struct.pack("<I", int(vt))
