@@ -24,11 +24,12 @@ gguf_structural_merge.py — структурное слияние двух кв
                 ssm_beta_alpha <- [ssm_beta|ssm_alpha]; порядок из имени целевого
                 суффикса); конкатенация по ne1 для 2D = конкатенация строк,
                 квантование не трогается;
-             3) synth — синтез: нормы (в имени есть "norm") = единицы F32
-                (identity), остальное = нули; крупные нулевые тензоры пишутся
-                Q2_K (d=0 даёт точный ноль). Отключённые нулём ветки — слой
-                ведёт себя как identity (схема LLaMA Pro), перенос весов донора
-                сохранён для последующего дообучения.
+             3) synth — синтез недостающих тензоров по семантике qwen4exp.cpp:
+                hc-гаммы хранятся как (1 + w), вес записи блока = 2*sigmoid(inject),
+                поэтому hc_*_norm = -1 (гамма 0: вход миксера и выход блока ровно 0,
+                слой — точный passthrough), прочие нормы = 1 (identity RMSNorm),
+                проекции = 0; крупные нули пишутся Q2_K (d=0 — точный ноль).
+                Перенесённые веса донора сохраняются для последующего дообучения.
            MTP-слой базы (blk с nextn.*) переносится в конец; послойные KV-массивы
            базы длиной block_count (recurrent_layers, compress_ratios, ...) продлеваются
            под итоговый block_count (донорский слой j получает значение val[j]).
@@ -178,15 +179,19 @@ def add_fused(writer: GGUFWriter, name: str, comps, out_shape) -> None:
     writer.add_tensor(name, data, raw_shape=raw_shape, raw_dtype=tt)
 
 def add_synth(writer: GGUFWriter, name: str, shape, kind: str) -> None:
-    """Синтез недостающего тензора базы: нормы — единицы F32 (identity), прочее —
-    нули (ветка отключена, LLaMA Pro). Крупные нули пишутся Q2_K: нулевой масштаб
-    d=0 декодируется в точный ноль, ~2.6 бита/элемент вместо 32."""
+    """Синтез недостающего тензора базы. Семантика из qwen4exp.cpp:
+    hc-гаммы хранятся как (1 + w), а вес записи блока = 2*sigmoid(inject) —
+    поэтому для отключения ветки hc_*_norm пишется -1 (гамма=0 -> вход миксера 0 ->
+    выход блока ровно 0), а не +1 (гамма=2) и не 0 (гамма=1: блок считает и
+    добавляет чужой выход с весом 1). Прочие нормы — единицы (identity RMSNorm),
+    остальное — нули. Крупные нули пишутся Q2_K (d=0 даёт точный ноль)."""
     g = tuple(int(x) for x in shape)
     n = 1
     for x in g:
         n *= x
-    if kind == "ones" or n * 4 <= SYNTH_Q2_K_MIN_BYTES:
-        data = np.ones(n, np.float32) if kind == "ones" else np.zeros(n, np.float32)
+    if kind in ("ones", "negones") or n * 4 <= SYNTH_Q2_K_MIN_BYTES:
+        val = {"ones": 1.0, "negones": -1.0}.get(kind, 0.0)
+        data = np.full(n, val, np.float32)
         writer.add_tensor(name, data, raw_shape=tuple(reversed(g)),
                           raw_dtype=GGMLQuantizationType.F32)
         return
@@ -397,7 +402,13 @@ def adapt_layer_actions(donor_layer: Dict[str, object], required: set,
             continue
         if shapes.get(suf):
             shape = sorted(shapes[suf])[0]
-            actions[suf] = ("synth", shape, "ones" if "norm" in suf else "zeros")
+            if suf.startswith("hc_") and "norm" in suf:
+                kind = "negones"
+            elif "norm" in suf:
+                kind = "ones"
+            else:
+                kind = "zeros"
+            actions[suf] = ("synth", shape, kind)
             continue
         reasons.append(f"{suf}: отсутствует в доноре и не синтезируется")
     return (not reasons), reasons, actions, consumed
@@ -624,9 +635,9 @@ def main() -> None:
                      "attn_qkv_gate=[qkv|gate], ssm_beta_alpha=[beta|alpha]; "
                      "при деградации генерации проверьте FUSE_MAP")
             if adapt_counts["synth"]:
-                warn(f"синтезировано {adapt_counts['synth']} тензоров: нормы=1 (identity), "
-                     f"проекции=0 (ветки отключены, схема LLaMA Pro) — перенесённые веса донора "
-                     f"активируются только дообучением")
+                warn(f"синтезировано {adapt_counts['synth']} тензоров: hc-нормы=-1 (гамма 0, "
+                     f"блок-донор = точный passthrough), прочие нормы=1, проекции=0 — "
+                     f"перенесённые веса донора активируются только дообучением")
         if len(order) != len(layers_base):
             bc = kv(r_base, f"{arch_base}.block_count")
             for key, fld in r_base.fields.items():
