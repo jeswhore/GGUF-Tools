@@ -11,10 +11,12 @@ gguf_blackbox.py — лаборатория чёрного ящика для б�
           писатель GGUF v3 (ручная сериализация заголовка, KV и tensor-info
           с полным контролем смещений, выравнивания, порядка и РАЗДЕЛЯЕМЫХ
           смещений — то, что скрывает gguf-py);
-  ВЫХОД : кандидат-файл; чёрный ящик сравнивает пару (оригинал, кандидат)
-          на одинаковых промптах при greedy: текст должен совпасть, tok/s не
-          упасть, файл должен загрузиться. Вердикты: PASS / EQUIV / SLOWER /
-          FAIL / BROKEN. Никакой теории о внутренностях модели — только замер.
+  ВЫХОД : кандидат-файл. Режим lab только СОЗДАЁТ его (одна трансформация,
+          имя файла в -o, бенчмарков нет); чёрно-ящичная проверка пары
+          (оригинал, кандидат) на одинаковых промптах при greedy — отдельный
+          режим verify: текст должен совпасть, tok/s не упасть, файл должен
+          загрузиться. Вердикты verify: PASS / EQUIV / SLOWER / FAIL / BROKEN.
+          Никакой теории о внутренностях модели — только замер.
 
 Батарея трансформаций (кардинально новые рычаги байт-кода):
   copy           контроль: байт-в-байт копия — валидирует сам чёрный ящик
@@ -40,16 +42,17 @@ Runtime-альтернативы, найденные в исследовании
 
 Режимы:
   probe    байтовый аудит: дубликаты, нулевые тензоры, выравнивание, профиль байт
-  lab      прогнать батарею трансформаций с чёрно-ящичной проверкой (таблица)
-  verify   проверить ЛЮБОЙ кандидат (в т.ч. ваш собственный hex-edit) против входа
+  lab      создать изменённый GGUF ОДНОЙ трансформацией: имя файла в -o,
+           бенчмарков нет; проверить полученное (по желанию) — режим verify
+  verify   сравнить ЛЮБОЙ кандидат (в т.ч. ваш собственный hex-edit) с входом
   selftest самотест писателя и трансформаций на синтетических GGUF
 
 Требования: pip install gguf numpy
 Примеры:
   python gguf_blackbox.py probe model.gguf
-  python gguf_blackbox.py lab model.gguf -o lab_out
-  python gguf_blackbox.py lab model.gguf --transforms copy,dedup,align4096
-  python gguf_blackbox.py verify model.gguf my-hex-edit.gguf -n 128
+  python gguf_blackbox.py lab model.gguf -o out.gguf
+  python gguf_blackbox.py lab model.gguf -o out.gguf --transform order-hot
+  python gguf_blackbox.py verify model.gguf out.gguf -n 128
   python gguf_blackbox.py selftest
 """
 from __future__ import annotations
@@ -63,6 +66,8 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -157,19 +162,85 @@ def run_split(cmd: List[str], timeout: int) -> Tuple[int, str, str]:
         return 127, "", f"не удалось запустить: {e}"
 
 
+class Progress:
+    def __init__(self, total: int, label: str):
+        self.total = max(1, int(total))
+        self.done = 0
+        self.label = label
+        self.active = self.total >= (1 << 26)
+        self._shown = False
+
+    def update(self, n: int) -> None:
+        if not self.active:
+            return
+        self.done += n
+        frac = min(1.0, self.done / self.total)
+        filled = int(28 * frac)
+        sys.stdout.write(f"\r{self.label} [{'#' * filled}{'-' * (28 - filled)}] "
+                         f"{100 * frac:5.1f}% {fmt_size(self.done)}")
+        sys.stdout.flush()
+        self._shown = True
+
+    def close(self) -> None:
+        if self._shown:
+            self._shown = False
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+
+
+def run_split_live(cmd: List[str], timeout: int, label: str) -> Tuple[int, str, str]:
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, errors="replace")
+    except OSError as e:
+        return 127, "", f"не удалось запустить: {e}"
+    out: List[str] = []
+    err: List[str] = []
+
+    def drain(pipe, store: List[str]) -> None:
+        try:
+            for line in pipe:
+                store.append(line)
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=drain, args=(p.stdout, out), daemon=True)
+    t_err = threading.Thread(target=drain, args=(p.stderr, err), daemon=True)
+    t_out.start()
+    t_err.start()
+    t0 = time.time()
+    shown = False
+    while p.poll() is None:
+        el = time.time() - t0
+        if el > timeout:
+            p.kill()
+            return 124, "".join(out), "".join(err)
+        sys.stdout.write(f"\r{label}: {int(el):4d} с ...")
+        sys.stdout.flush()
+        shown = True
+        time.sleep(1)
+    p.wait()
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    if shown:
+        sys.stdout.write("\r" + " " * 60 + "\r")
+        sys.stdout.flush()
+    return p.returncode, "".join(out), "".join(err)
+
+
 def parse_tps(text: str) -> Optional[float]:
     m = re.findall(r"([\d.]+)\s*tokens per second", text)
     return float(m[-1]) if m else None
 
 
 def ab_run(tool: str, path: str, prompt: str, n: int, threads: Optional[int],
-           timeout: int, no_echo: bool) -> Tuple[int, str, Optional[float], str]:
+           timeout: int, no_echo: bool, label: str = "A/B") -> Tuple[int, str, Optional[float], str]:
     cmd = [tool, "-m", path, "-p", prompt, "-n", str(n), "--temp", "0"]
     if no_echo:
         cmd.append("--no-display-prompt")
     if threads:
         cmd += ["-t", str(threads)]
-    rc, so, se = run_split(cmd, timeout)
+    rc, so, se = run_split_live(cmd, timeout, f"{label} {os.path.basename(path)}")
     text = so.strip()
     if not no_echo and text.startswith(prompt):
         text = text[len(prompt):].strip()
@@ -208,17 +279,21 @@ def tensor_nbytes(t) -> int:
     return int(np.asarray(t.data).nbytes)
 
 
-def tensor_hash(t) -> str:
+def tensor_hash(t, progress=None) -> str:
     h = hashlib.blake2b(digest_size=16)
     for chunk in tensor_chunks(t):
         h.update(chunk)
+        if progress is not None:
+            progress.update(len(chunk))
     return h.hexdigest()
 
 
-def tensor_is_zero(t) -> bool:
+def tensor_is_zero(t, progress=None) -> bool:
     for chunk in tensor_chunks(t):
         if chunk.count(b"\x00") != len(chunk):
             return False
+        if progress is not None:
+            progress.update(len(chunk))
     return True
 
 
@@ -248,7 +323,7 @@ class LazyTensor:
         self._data = None
 
 
-def expert_fp(t, n_expert: int) -> Optional[np.ndarray]:
+def expert_fp(t, n_expert: int, progress=None) -> Optional[np.ndarray]:
     arr = np.ascontiguousarray(t.data)
     mv = memoryview(arr).cast("B")
     if len(mv) == 0 or len(mv) % n_expert != 0:
@@ -258,8 +333,11 @@ def expert_fp(t, n_expert: int) -> Optional[np.ndarray]:
     for e in range(n_expert):
         seg = mv[e * cs:(e + 1) * cs]
         for i in range(0, len(seg), CHUNK):
+            piece = seg[i:i + CHUNK]
             fp[e] += np.bincount(
-                np.frombuffer(seg[i:i + CHUNK], dtype=np.uint8), minlength=256)
+                np.frombuffer(piece, dtype=np.uint8), minlength=256)
+            if progress is not None:
+                progress.update(len(piece))
     norms = np.linalg.norm(fp, axis=1, keepdims=True)
     norms[norms == 0] = 1
     return fp / norms
@@ -301,8 +379,10 @@ def permute_experts(tmap: Dict[str, object], experts: int) -> Dict[str, object]:
             cur = by_layer.get(int(m.group(1)))
             if cur is None or tensor_nbytes(t) > tensor_nbytes(cur):
                 by_layer[int(m.group(1))] = t
+    pf = Progress(sum(tensor_nbytes(r) for r in by_layer.values()),
+                  "permute: аффинность")
     for lid, ref in by_layer.items():
-        fp = expert_fp(ref, experts)
+        fp = expert_fp(ref, experts, pf)
         if fp is None:
             continue
         perm = greedy_order(fp)
@@ -316,6 +396,7 @@ def permute_experts(tmap: Dict[str, object], experts: int) -> Dict[str, object]:
                 continue
             if "_exps." in suf or suf == "ffn_gate_inp.weight" or suf == "exp_probs_b.bias":
                 provider[name] = LazyTensor(t, perm)
+    pf.close()
     return provider
 
 
@@ -366,7 +447,7 @@ def src_alignment(reader: GGUFReader) -> int:
 
 def write_gguf(path: str, reader: GGUFReader, provider: Dict[str, object],
                order: List[str], alignment: int, dedup: bool,
-               tag: Optional[str] = None) -> dict:
+               tag: Optional[str] = None, label: str = "") -> dict:
     arch = kv(reader, "general.architecture")
     if not arch:
         die("в источнике нет general.architecture")
@@ -407,13 +488,16 @@ def write_gguf(path: str, reader: GGUFReader, provider: Dict[str, object],
     placed: Dict[str, int] = {}
     first_by_hash: Dict[str, str] = {}
     pos = 0
+    total_write = 0
+    ph = Progress(sum(tensor_nbytes(provider[nm]) for nm in order),
+                  f"{label}: хеширование") if dedup else None
     for nm in order:
         t = provider[nm]
         nb = tensor_nbytes(t)
         if nb <= 0:
             die(f"тензор нулевого размера: {nm}")
         if dedup:
-            h = tensor_hash(t)
+            h = tensor_hash(t, ph)
             prev = first_by_hash.get(h)
             if prev is not None:
                 placed[nm] = placed[prev]
@@ -422,6 +506,9 @@ def write_gguf(path: str, reader: GGUFReader, provider: Dict[str, object],
         placed[nm] = pos
         pos += nb
         pos = (pos + alignment - 1) // alignment * alignment
+        total_write += nb
+    if ph is not None:
+        ph.close()
     info_blob = bytearray()
     for nm in order:
         t = provider[nm]
@@ -434,13 +521,16 @@ def write_gguf(path: str, reader: GGUFReader, provider: Dict[str, object],
         info_blob += struct.pack("<Q", placed[nm])
     written_offsets: set = set()
     shared = 0
+    pw = Progress(total_write, f"{label}: запись")
     try:
         with open(path, "wb") as fh:
             fh.write(struct.pack("<IIQQ", GGUF_MAGIC, 3, len(order), counter[0]))
             fh.write(kv_blob)
             fh.write(info_blob)
             data_start = (fh.tell() + alignment - 1) // alignment * alignment
-            fh.write(b"\x00" * (data_start - fh.tell()))
+            pad0 = data_start - fh.tell()
+            if pad0:
+                fh.write(b"\x00" * pad0)
             for nm in order:
                 off = placed[nm]
                 if off in written_offsets:
@@ -449,21 +539,30 @@ def write_gguf(path: str, reader: GGUFReader, provider: Dict[str, object],
                 target = data_start + off
                 if fh.tell() > target:
                     die("внутренняя ошибка раскладки тензоров")
-                fh.write(b"\x00" * (target - fh.tell()))
+                pad = target - fh.tell()
+                if pad:
+                    fh.write(b"\x00" * pad)
+                    pw.update(pad)
                 t = provider[nm]
                 for chunk in tensor_chunks(t):
                     fh.write(chunk)
+                    pw.update(len(chunk))
                 end = (target + tensor_nbytes(t) + alignment - 1) // alignment * alignment
-                fh.write(b"\x00" * (end - fh.tell()))
+                pad2 = end - fh.tell()
+                if pad2:
+                    fh.write(b"\x00" * pad2)
+                    pw.update(pad2)
                 written_offsets.add(off)
                 if isinstance(t, LazyTensor):
                     t.release()
     except Exception:
+        pw.close()
         try:
             os.remove(path)
         except OSError:
             pass
         raise
+    pw.close()
     return {"shared": shared, "size": os.path.getsize(path)}
 
 
@@ -500,16 +599,19 @@ def order_layer(tmap: Dict[str, object]) -> List[str]:
 
 def make_transform(name: str):
     def t_copy(reader, tmap, src, out):
-        write_gguf(out, reader, tmap, list(tmap), src_alignment(reader), False)
+        write_gguf(out, reader, tmap, list(tmap), src_alignment(reader), False,
+                   label="copy")
         return "контроль: байт-в-байт копия"
 
     def t_dedup(reader, tmap, src, out):
-        st = write_gguf(out, reader, tmap, list(tmap), src_alignment(reader), True, tag="dedup")
+        st = write_gguf(out, reader, tmap, list(tmap), src_alignment(reader), True,
+                        tag="dedup", label="dedup")
         return f"разделяемых смещений: {st['shared']}"
 
     def t_align(a: int):
         def t(reader, tmap, src, out):
-            write_gguf(out, reader, tmap, list(tmap), a, False, tag=f"align{a}")
+            write_gguf(out, reader, tmap, list(tmap), a, False,
+                       tag=f"align{a}", label=f"align{a}")
             return f"выравнивание {a}"
         return t
 
@@ -522,7 +624,7 @@ def make_transform(name: str):
             else:
                 order = list(reversed(list(tmap)))
             write_gguf(out, reader, tmap, order, src_alignment(reader), False,
-                       tag=f"order-{kind}")
+                       tag=f"order-{kind}", label=f"order-{kind}")
             return f"порядок: {kind}"
         return t
 
@@ -532,7 +634,7 @@ def make_transform(name: str):
             raise RuntimeError("модель не MoE: экспертные тензоры не найдены")
         provider = permute_experts(tmap, experts)
         write_gguf(out, reader, provider, list(tmap), src_alignment(reader), False,
-                   tag="permute-experts")
+                   tag="permute-experts", label="permute-experts")
         return f"переставлены эксперты (experts={experts})"
 
     if name == "copy":
@@ -596,8 +698,10 @@ def mode_probe(args) -> None:
         log(f"  байты {k:16s}: {fmt_size(v)} ({100 * v / total:.1f}%)")
     if args.dedup_scan:
         groups: Dict[str, List[str]] = {}
+        ph = Progress(sum(tensor_nbytes(t) for t in tmap.values()), "хеширование")
         for nm, t in tmap.items():
-            groups.setdefault(tensor_hash(t), []).append(nm)
+            groups.setdefault(tensor_hash(t, ph), []).append(nm)
+        ph.close()
         dups = [g for g in groups.values() if len(g) > 1]
         dup_bytes = 0
         for g in dups:
@@ -605,7 +709,9 @@ def mode_probe(args) -> None:
             log(f"  дубликаты ({fmt_size(tensor_nbytes(tmap[g[0]]))}): {', '.join(g)}")
         log(f"итого дублируемых байт: {fmt_size(dup_bytes)} "
             f"({100 * dup_bytes / total:.2f}% файла); прогоните lab-трансформацию dedup")
-    zeros = [nm for nm, t in tmap.items() if tensor_is_zero(t)]
+    pz = Progress(sum(tensor_nbytes(t) for t in tmap.values()), "нулевой скан")
+    zeros = [nm for nm, t in tmap.items() if tensor_is_zero(t, pz)]
+    pz.close()
     if zeros:
         warn(f"полностью нулевые тензоры ({len(zeros)}): {', '.join(zeros[:8])}")
     log("напоминание: decode в RAM = пропускная способность / байты на токен; "
@@ -621,11 +727,13 @@ def mode_verify(args) -> None:
     help_out = run_split([tool, "--help"], 60)
     no_echo = "--no-display-prompt" in (help_out[1] + help_out[2])
     rc0, text0, tps0, _ = ab_run(tool, os.path.abspath(args.model), args.prompt,
-                                 args.n, args.threads, args.timeout, no_echo)
+                                 args.n, args.threads, args.timeout, no_echo,
+                                 label="замер входа")
     if tps0 is None:
         die(f"вход не дал tok/s (rc={rc0})")
     rc1, text1, tps1, se1 = ab_run(tool, os.path.abspath(args.candidate), args.prompt,
-                                  args.n, args.threads, args.timeout, no_echo)
+                                   args.n, args.threads, args.timeout, no_echo,
+                                   label="замер кандидата")
     if tps1 is None:
         die(f"кандидат не дал tok/s (rc={rc1}); хвост stderr:\n{se1[-800:]}")
     same = text1 == text0
@@ -640,78 +748,26 @@ def mode_verify(args) -> None:
 
 def mode_lab(args) -> None:
     src = os.path.abspath(args.model)
+    out = os.path.abspath(args.output)
+    if out == src:
+        die("выходной файл совпадает со входным — оригинал не перезаписывается")
     reader, tmap = load(src)
-    in_size = os.path.getsize(src)
-    stem = str(Path(src).with_suffix(""))
-    outdir = os.path.abspath(args.out) if args.out else stem + "-lab"
-    os.makedirs(outdir, exist_ok=True)
-    tool = find_llama_cli()
-    no_echo = False
-    base_text: Optional[str] = None
-    base_tps: Optional[float] = None
-    if tool:
-        help_out = run_split([tool, "--help"], 60)
-        no_echo = "--no-display-prompt" in (help_out[1] + help_out[2])
-        log("чёрный ящик: замер входа (greedy, одинаковые промпты для всех кандидатов)")
-        rc0, text0, tps0, se0 = ab_run(tool, src, args.prompt, args.n, args.threads,
-                                       args.timeout, no_echo)
-        if tps0 is None:
-            die(f"вход не дал tok/s (rc={rc0}); хвост stderr:\n{se0[-800:]}")
-        base_text, base_tps = text0, tps0
-        log(f"вход: {tps0:.2f} tok/s")
-    else:
-        warn("llama-cli не найден: лаборатория работает в режиме сборки (без A/B)")
-    names = [n.strip() for n in args.transforms.split(",") if n.strip()]
-    unknown = [n for n in names if n not in TRANSFORM_NAMES]
-    if unknown:
-        die(f"неизвестные трансформации: {', '.join(unknown)}; доступны: "
+    fn = make_transform(args.transform)
+    if fn is None:
+        die(f"неизвестная трансформация: {args.transform}; доступны: "
             f"{', '.join(TRANSFORM_NAMES)}")
-    control_ok = True
-    results: List[Tuple[str, str, float, float, str]] = []
-    for name in names:
-        fn = make_transform(name)
-        out = os.path.join(outdir, f"{Path(src).stem}-{name}.gguf")
-        info = ""
-        try:
-            info = fn(reader, tmap, src, out)
-        except Exception as e:
-            results.append((name, "BROKEN", 0.0, 0.0, f"сборка не удалась: {e}"))
-            log(f"{name}: BROKEN (сборка: {e})")
-            continue
-        size_delta = 100 * (os.path.getsize(out) - in_size) / (in_size or 1)
-        if tool and base_tps is not None:
-            rc, text, tps, se = ab_run(tool, out, args.prompt, args.n, args.threads,
-                                       args.timeout, no_echo)
-            verdict = classify(rc, tps, text or "", base_text, base_tps, control_ok)
-            if name == "copy":
-                control_ok = verdict not in ("FAIL", "BROKEN")
-                if not control_ok:
-                    warn("контроль copy разошёлся: детерминизм не подтверждён — "
-                         "дальнейшие сравнения текста по нечёткому порогу")
-                if verdict == "BROKEN":
-                    die(f"контроль copy BROKEN — писатель байтов даёт невалидный файл; "
-                        f"хвост stderr:\n{se[-800:]}")
-            ratio = (tps / base_tps) if tps is not None else 0.0
-            results.append((name, verdict, size_delta, ratio, info))
-            log(f"{name}: {verdict} (x{ratio:.2f}, размер {size_delta:+.1f}%) {info}")
-        else:
-            results.append((name, "BUILT", size_delta, 0.0, info))
-            log(f"{name}: BUILT (размер {size_delta:+.1f}%) {info}")
-    log("итоговая таблица (по tok/s):")
-    for name, verdict, size_delta, ratio, info in sorted(
-            results, key=lambda r: -r[3]):
-        log(f"  {name:16s} {verdict:7s} x{ratio:.2f}  размер {size_delta:+.1f}%  {info}")
-    if args.cleanup:
-        for name, verdict, _, _, _ in results:
-            if verdict not in ("PASS", "EQUIV"):
-                p = os.path.join(outdir, f"{Path(src).stem}-{name}.gguf")
-                try:
-                    os.remove(p)
-                    log(f"удалён непрошедший: {p}")
-                except OSError:
-                    pass
-    log("PASS = эквивалентно и быстрее; EQUIV = эквивалентно без прироста; "
-        "SLOWER/FAIL/BROKEN отбракованы чёрным ящиком")
+    in_size = os.path.getsize(src)
+    log(f"трансформация '{args.transform}': {src} -> {out}")
+    try:
+        info = fn(reader, tmap, src, out)
+    except Exception as e:
+        die(f"сборка не удалась: {e}")
+    out_size = os.path.getsize(out)
+    log(f"готово: {out}")
+    log(f"размер: {fmt_size(out_size)} "
+        f"({100 * (out_size - in_size) / (in_size or 1):+.1f}% к входу); {info}")
+    log("запуск как обычно: llama-cli -m <этот файл> -p <промпт>; "
+        "сравнить с оригиналом (по желанию): verify <оригинал> <этот файл>")
 
 
 def mode_selftest(args) -> None:
@@ -843,16 +899,13 @@ def main() -> None:
                    help="полное сканирование дубликатов (читает весь файл)")
     p.set_defaults(func=mode_probe)
 
-    p = sub.add_parser("lab", help="батарея трансформаций с чёрно-ящичной проверкой")
+    p = sub.add_parser("lab", help="создать изменённый GGUF одной трансформацией: "
+                                   "имя файла в -o; бенчмарков нет (проверка — режим verify)")
     p.add_argument("model")
-    p.add_argument("-o", "--out", default=None, help="каталог кандидатов (default <модель>-lab)")
-    p.add_argument("--transforms", default=",".join(TRANSFORM_NAMES),
-                   help=f"список через запятую (default: все — {', '.join(TRANSFORM_NAMES)})")
-    p.add_argument("-p", "--prompt", default="Расскажи подробно, как устроен транзистор.")
-    p.add_argument("-n", type=int, default=128)
-    p.add_argument("-t", "--threads", type=int, default=None)
-    p.add_argument("--timeout", type=int, default=1800)
-    p.add_argument("--cleanup", action="store_true", help="удалить непрошедших кандидатов")
+    p.add_argument("-o", "--output", required=True,
+                   help="имя НОВОГО GGUF-файла на выходе")
+    p.add_argument("--transform", default="dedup", choices=TRANSFORM_NAMES,
+                   help=f"трансформация (default: dedup; варианты: {', '.join(TRANSFORM_NAMES)})")
     p.set_defaults(func=mode_lab)
 
     p = sub.add_parser("verify", help="проверить произвольный кандидат против входа")
