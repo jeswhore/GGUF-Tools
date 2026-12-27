@@ -286,15 +286,10 @@ def slim_zero(writer: GGUFWriter, name: str, t) -> bool:
     return True
 
 def f32_to_f16_exact(t) -> Optional[np.ndarray]:
-    if t.tensor_type != GGMLQuantizationType.F32:
-        return None
-    data = np.ascontiguousarray(t.data)
-    if data.dtype != np.float32:
-        return None
-    h16 = data.astype(np.float16)
-    if not np.array_equal(h16.astype(np.float32), data):
-        return None
-    return h16
+    """ОТКЛЮЧЕНО: F16-веса попадают в бинарные операции f32⊗f16, которые CPU-бэкенд
+    llama.cpp не поддерживает (binary-ops.cpp: unsupported types) — краш llama-bench
+    и медленный путь в llama-cli. Экономия байт ~1% не стоит нестабильности."""
+    return None
 
 
 # ---------- основной поток ----------
