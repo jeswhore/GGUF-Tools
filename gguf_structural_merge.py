@@ -34,12 +34,30 @@ gguf_structural_merge.py — структурное слияние двух кв
            базы длиной block_count (recurrent_layers, compress_ratios, ...) продлеваются
            под итоговый block_count (донорский слой j получает значение val[j]).
 
+  --adapt при РАЗНОЙ ШИРИНЕ (embedding_length базы != донора) — кросс-ширинная
+           адаптация: донорские full-attention слои конвертируются в слоты базы
+           по классу блока (периодичность форм базы детектится автоматически):
+             - входная ось (ne0) расширяется дозаписью нулевых квант-блоков
+               (валидно для scale-based типов, деквант не нужен), усечение —
+               по block-aligned границе;
+             - выходная ось (ne1) — нулевые строки (мёртвые головы/нейроны);
+             - 1D нормы: при совпадении размера берётся донор, иначе — своя
+               норма базы (обученная, байт-в-байт);
+             - MoE-эксперты донора сворачиваются в плотные FFN слота базы
+               (--collapse avg: де квант -> взвешенное среднее по нормам
+               роутера -> реквант в тип донора; --collapse top: байт-точный
+               топ-эксперт);
+             - слои донора без слотов в графе базы (рекуррентные ssm, MTP)
+               пропускаются.
+           Качество экспериментально: инородные представления в стриме базы
+           дают шум до annealing. Словарь всегда от базы (--force при разных).
+
 Архитектуры могут различаться: метаданные (архитектура, гиперпараметры,
 токенизатор, выходная головка) всегда берутся от базовой модели, а совместимость
 слоёв определяется по именам/формам тензоров. Флаг --require-same-arch
 возвращает старое строгое поведение. Разные токенизаторы (разное число токенов)
-проходимы с --force; модели разной ширины (embedding_length) не сливаемы в
-принципе — скрипт сообщит об этом отдельной диагностикой.
+проходимы с --force; разная ширина проходима с --adapt (кросс-ширинная
+адаптация, см. выше) — без --adapt скрипт сообщит диагностику.
 
 Требования: pip install gguf numpy
 Примеры:
@@ -60,6 +78,7 @@ import numpy as np
 
 try:
     from gguf import GGUFReader, GGUFWriter, GGUFValueType, GGMLQuantizationType
+    from gguf.quants import dequantize as gguf_dequantize, quantize as gguf_quantize
 except ImportError:
     sys.exit("нет пакета gguf: pip install gguf")
 
@@ -70,6 +89,24 @@ FUSE_MAP = {
     "ssm_beta_alpha.weight": ("ssm_beta.weight", "ssm_alpha.weight"),
 }
 SYNTH_Q2_K_MIN_BYTES = 1 << 20
+
+# кросс-ширинная адаптация: роль донорского суффикса -> слот базы;
+# источники свёртки MoE -> плотные FFN
+WIDTH_ROLE_MAP = {
+    "attn_q.weight": "attn_q.weight",
+    "attn_k.weight": "attn_k.weight",
+    "attn_v.weight": "attn_v.weight",
+    "attn_output.weight": "attn_output.weight",
+    "attn_q_norm.weight": "attn_q_norm.weight",
+    "attn_k_norm.weight": "attn_k_norm.weight",
+    "attn_norm.weight": "attn_norm.weight",
+    "post_attention_norm.weight": "post_attention_norm.weight",
+}
+WIDTH_COLLAPSE = {
+    "ffn_gate.weight": "ffn_gate_exps.weight",
+    "ffn_up.weight": "ffn_up_exps.weight",
+    "ffn_down.weight": "ffn_down_exps.weight",
+}
 
 def log(msg: str) -> None:
     print(f"[merge] {msg}")
@@ -213,6 +250,12 @@ def write_layer(writer: GGUFWriter, actions: Dict[str, tuple], new_idx: int) -> 
             add_raw(writer, name, act[1])
         elif act[0] == "fuse":
             add_fused(writer, name, act[1], act[2])
+        elif act[0] == "pad":
+            data, g2 = pad_to_shape(act[1], act[2], act[3])
+            add_prepared(writer, name, data, g2, act[1].tensor_type)
+        elif act[0] == "collapse":
+            data, g2 = collapse_experts(act[1], act[2], act[4])
+            add_prepared(writer, name, data, g2, act[1].tensor_type)
         else:
             add_synth(writer, name, act[1], act[2])
     return len(actions)
@@ -416,6 +459,166 @@ def adapt_layer_actions(donor_layer: Dict[str, object], required: set,
 
 # ---------- стратегии ----------
 
+# ---------- кросс-ширинная адаптация (--adapt при разной ширине) ----------
+
+def detect_period(seq) -> int:
+    """Минимальный период последовательности (для классов блоков и KV-массивов)."""
+    n = len(seq)
+    for p in range(1, n // 2 + 1):
+        if n % p == 0 and all(seq[i] == seq[i % p] for i in range(n)):
+            return p
+    return n
+
+def dequant_any(t) -> np.ndarray:
+    tt = t.tensor_type
+    d = np.ascontiguousarray(t.data)
+    if tt in (GGMLQuantizationType.F32, GGMLQuantizationType.F16, GGMLQuantizationType.BF16):
+        return d.astype(np.float32).reshape(-1)
+    return gguf_dequantize(d.reshape(-1), tt).astype(np.float32)
+
+def pad_to_shape(t, target: Tuple[int, int]):
+    """Байт-точный паддинг/усечение 2D тензора до target (GGML-порядок).
+    Входная ось: дозапись нулевых блоков в каждую строку; выходная: нулевые строки.
+    Возвращает (data, g2)."""
+    g = norm_shape(t)
+    if len(g) != 2 or len(target) != 2:
+        die(f"паддинг: ожидался 2D тензор, {t.name}: {g} -> {target}")
+    tt = t.tensor_type
+    data = np.ascontiguousarray(t.data).reshape(-1)
+    d0, d1 = g
+    b0, b1 = target
+    if (tt in (GGMLQuantizationType.F32, GGMLQuantizationType.F16,
+               GGMLQuantizationType.BF16)):
+        esize = data.dtype.itemsize
+        row_old, row_new = d0 * esize, b0 * esize
+        n_rows = min(d1, b1)
+        rows = []
+        for r in range(n_rows):
+            row = data[r * row_old:(r + 1) * row_old]
+            rows.append(row if row_new <= row_old else
+                        np.concatenate([row, np.zeros(row_new - row_old, data.dtype)]))
+        if b1 > d1:
+            rows += [np.zeros(row_new, data.dtype) for _ in range(b1 - d1)]
+        return np.ascontiguousarray(np.concatenate(rows) if rows else data[:0]), (b0, b1)
+    be, bb = quant_info(tt)
+    if d0 % be or b0 % be:
+        die(f"паддинг {t.name}: ne0 {d0}->{b0} не кратен блоку {be}")
+    row_old, row_new = d0 // be * bb, b0 // be * bb
+    n_rows = min(d1, b1)
+    rows = []
+    for r in range(n_rows):
+        row = data[r * row_old:(r + 1) * row_old]
+        rows.append(row if row_new <= row_old else
+                    np.concatenate([row, np.zeros(row_new - row_old, np.uint8)]))
+    if b1 > d1:
+        rows += [np.zeros(row_new, np.uint8) for _ in range(b1 - d1)]
+    return np.ascontiguousarray(np.concatenate(rows) if rows else data[:0]), (b0, b1)
+
+def collapse_experts(t_exps, t_router, mode: str):
+    """Свёртка MoE в плотный тензор: avg — де квант -> взвешенное среднее по
+    нормам колонок роутера -> реквант в тип донора; top — байт-точный топ-эксперт.
+    Возвращает (data, g2) в размерностях донора."""
+    g = norm_shape(t_exps)
+    if len(g) != 3:
+        die(f"коллапс: ожидался 3D MoE-тензор, {t_exps.name}: {g}")
+    n_exp = g[-1]
+    raw = np.ascontiguousarray(t_exps.data).reshape(-1)
+    if raw.size % n_exp:
+        die(f"коллапс: {raw.size} байт не делятся на {n_exp} экспертов")
+    per = raw.size // n_exp
+    ne0_r = int(t_router.shape[0])
+    rd = dequant_any(t_router)
+    if rd.size != ne0_r * n_exp:
+        die(f"коллапс: роутер {rd.size} != {ne0_r}x{n_exp}")
+    w = np.linalg.norm(rd.reshape(n_exp, ne0_r), axis=1)
+    w = w / max(w.sum(), 1e-30)
+    if mode == "top":
+        e = int(np.argmax(w))
+        return np.ascontiguousarray(raw[e * per:(e + 1) * per]), g[:-1]
+    acc = None
+    tt = t_exps.tensor_type
+    for e in range(n_exp):
+        chunk = raw[e * per:(e + 1) * per]
+        if tt in (GGMLQuantizationType.F32, GGMLQuantizationType.F16,
+                  GGMLQuantizationType.BF16):
+            de = chunk.astype(np.float32)
+        else:
+            de = gguf_dequantize(chunk, tt).astype(np.float32)
+        m = de.reshape(g[1], g[0])
+        acc = m * w[e] if acc is None else acc + m * w[e]
+    flat = np.ascontiguousarray(acc.reshape(-1))
+    if tt == GGMLQuantizationType.F32:
+        return flat, g[:-1]
+    q = gguf_quantize(flat, tt)
+    return np.ascontiguousarray(q).reshape(-1), g[:-1]
+
+def add_prepared(writer: GGUFWriter, name: str, data, g2: Tuple[int, ...], tt) -> None:
+    if data.dtype in (np.uint8, np.int8):
+        be, bb = quant_info(tt)
+        raw_shape = tuple(reversed(g2[1:])) + (g2[0] // be * bb,)
+    else:
+        raw_shape = tuple(reversed(g2))
+    writer.add_tensor(name, data, raw_shape=raw_shape, raw_dtype=tt)
+
+def plan_width_convert(layers_a, layers_b, args):
+    """Кросс-ширинный план: донорские full-attention слои -> слоты базы по классу
+    (периодичность форм базы). Возвращает (order, skipped, actions, counts, period)."""
+    counts = {"copy": 0, "fuse": 0, "synth": 0, "pad": 0, "collapse": 0}
+    sigs = {i: tuple(sorted((s, norm_shape(t)) for s, t in lyr.items()))
+            for i, lyr in layers_a.items()}
+    a_ids = sorted(layers_a)
+    period = detect_period([sigs[i] for i in a_ids])
+    rep_of_class = {}
+    for i in a_ids:
+        cls = i % period
+        if cls not in rep_of_class:
+            rep_of_class[cls] = i
+    log(f"W-ADAPT: классов блоков базы: {period} (представители {sorted(rep_of_class.values())})")
+
+    b_ids = [i for i in sorted(layers_b) if "attn_q.weight" in layers_b[i]
+             and not any(s.startswith("nextn.") for s in layers_b[i])]
+    skipped: Dict[int, List[str]] = {}
+    for i in sorted(layers_b):
+        if i not in set(b_ids):
+            skipped[i] = ["слой донора без attn_q (рекуррентный/MTP): в графе базы "
+                          "нет слотов для ssm/*"]
+
+    order: List[Tuple[str, int]] = [("a", i) for i in a_ids] + [("w", j) for j in b_ids]
+    actions: Dict[int, Dict[str, tuple]] = {}
+    n_new = len(a_ids)
+    for j in b_ids:
+        cls = n_new % period
+        rep = rep_of_class[cls]
+        rep_layer = layers_a[rep]
+        acts: Dict[str, tuple] = {}
+        reasons: List[str] = []
+        for suf, t_rep in sorted(rep_layer.items()):
+            target = norm_shape(t_rep)
+            d_suf = WIDTH_ROLE_MAP.get(suf, suf)
+            if len(target) == 1:
+                d_t = layers_b[j].get(d_suf)
+                if d_t is not None and norm_shape(d_t)[0] == target[0]:
+                    acts[suf] = ("copy", d_t)
+                else:
+                    acts[suf] = ("copy", t_rep)
+                counts["copy"] += 1
+            elif suf in WIDTH_ROLE_MAP and d_suf in layers_b[j]:
+                acts[suf] = ("pad", layers_b[j][d_suf], target, "zero")
+                counts["pad"] += 1
+            elif suf in WIDTH_COLLAPSE and WIDTH_COLLAPSE[suf] in layers_b[j]:
+                acts[suf] = ("collapse", layers_b[j][WIDTH_COLLAPSE[suf]], t_rep,
+                             target, args.collapse)
+                counts["collapse"] += 1
+            else:
+                reasons.append(f"{suf}: нет источника в доноре")
+        if reasons:
+            skipped[j] = reasons
+        else:
+            actions[j] = acts
+            n_new += 1
+    return order, skipped, actions, counts, period
+
+
 def plan_stack(layers_a, layers_b, args):
     core, shapes = layer_core_and_shapes(layers_a)
     types_a = {i: layer_type(lyr) for i, lyr in layers_a.items()}
@@ -519,6 +722,11 @@ def main() -> None:
     ap.add_argument("--force", action="store_true",
                     help="разрешить разные токенизаторы (разное число токенов): "
                          "словарь и output будут от базы, качество может деградировать")
+    ap.add_argument("--collapse", choices=["avg", "top"], default="avg",
+                    help="сворачивание MoE-экспертов донора в плотную FFN при "
+                         "кросс-ширинной адаптации: avg — де квант + взвешенное "
+                         "среднее по нормам роутера + реквант; top — байт-точный "
+                         "топ-эксперт (default: avg)")
     ap.add_argument("--require-same-arch", action="store_true",
                     help="запретить слияние моделей с разными general.architecture")
     ap.add_argument("--dry-run", action="store_true", help="показать план и выйти, ничего не писать")
@@ -555,16 +763,26 @@ def main() -> None:
              f"словарь и output будут от базы")
 
     emb_base, emb_donor = emb_dims(r_base, t_base, r_donor, t_donor)
+    width_adapt = False
     if emb_base is not None and emb_donor is not None and emb_base != emb_donor:
-        die(f"разная ширина моделей: embedding_length базы {emb_base} vs донора {emb_donor}. "
-            f"Все тензоры слоёв зависят от ширины, ни один не совпадёт по форме — байт-точное "
-            f"слияние без деквантования невозможно в принципе. С деквантованием слияние весов "
-            f"моделей разной ширины тоже невозможно: это разные пространства параметров "
-            f"(нейрон i базы не соответствует нейрону i донора).\n"
-            f"  осмысленные альтернативы:\n"
-            f"    - stack-слияние моделей ОДИННАКОВОЙ ширины (fine-tunes одной базы);\n"
-            f"    - расширение меньшей модели до ширины большей через обучение (LLaMA Pro / DUS + annealing);\n"
-            f"    - дистилляция или ансамбль на уровне инференса (llama-server с двумя моделями).")
+        if args.adapt and args.strategy == "stack":
+            width_adapt = True
+            warn(f"разная ширина ({emb_base} vs {emb_donor}): включена кросс-ширинная "
+                 f"адаптация — донор конвертируется в слоты базы (вход — нулевые блоки, "
+                 f"нормы — свои/базы, выход — нулевые строки), MoE-эксперты сворачиваются "
+                 f"в плотные FFN (--collapse {args.collapse}). Качество экспериментально: "
+                 f"гибрид требует annealing, инородные представления дают шум.")
+        else:
+            die(f"разная ширина моделей: embedding_length базы {emb_base} vs донора {emb_donor}. "
+                f"Все тензоры слоёв зависят от ширины, ни один не совпадёт по форме — байт-точное "
+                f"слияние без деквантования невозможно в принципе. С деквантованием слияние весов "
+                f"моделей разной ширины тоже невозможно: это разные пространства параметров "
+                f"(нейрон i базы не соответствует нейрону i донора).\n"
+                f"  осмысленные альтернативы:\n"
+                f"    - --adapt (stack): кросс-ширинная адаптация донора в слоты базы;\n"
+                f"    - stack-слияние моделей ОДИННАКОВОЙ ширины (fine-tunes одной базы);\n"
+                f"    - расширение меньшей модели до ширины большей через обучение (LLaMA Pro / DUS + annealing);\n"
+                f"    - дистилляция или ансамбль на уровне инференса (llama-server с двумя моделями).")
 
     layers_base, other_base = split_layers(t_base)
     layers_donor, other_donor = split_layers(t_donor)
@@ -589,10 +807,18 @@ def main() -> None:
             f"{len(b_ids)} уникальных слоёв донора пропущены (нужен --strategy stack)")
         plan_summary = f"итог ~ модель базы ({len(layers_base)} слоёв) + {len(taken_other)} тензоров донора"
     else:
-        order, skipped_layers, dropped_map, donor_actions, adapt_counts = \
-            plan_stack(layers_base, layers_donor, args)
-        n_b = sum(1 for s, _ in order if s == "b")
-        if n_b == 0:
+        if width_adapt:
+            order, skipped_layers, donor_actions, adapt_counts, w_period = \
+                plan_width_convert(layers_base, layers_donor, args)
+            dropped_map = {}
+        else:
+            order, skipped_layers, dropped_map, donor_actions, adapt_counts = \
+                plan_stack(layers_base, layers_donor, args)
+        n_b = sum(1 for s, _ in order if s != "a")
+        if n_b == 0 and width_adapt:
+            die("ни один слой донора не конвертируем в слоты базы "
+                "(нет full-attention слоёв с attn_q)")
+        if n_b == 0 and not width_adapt:
             base_sufs = set().union(*[set(l) for l in layers_base.values()]) if layers_base else set()
             donor_sufs = set().union(*[set(l) for l in layers_donor.values()]) if layers_donor else set()
             common = base_sufs & donor_sufs
@@ -624,7 +850,10 @@ def main() -> None:
                         f"несовместимых слоёв донора пропущено: {len(skipped_layers)}"
                         + (f", лишних тензоров донора отброшено: {n_dropped}" if n_dropped else "")
                         + (f"; адаптация: копий {adapt_counts['copy']}, слияний {adapt_counts['fuse']}, "
-                           f"синтез {adapt_counts['synth']}" if args.adapt else ""))
+                           f"синтез {adapt_counts['synth']}" if args.adapt and not width_adapt else "")
+                        + (f"; w-адаптация: паддинг {adapt_counts['pad']}, "
+                           f"коллапс MoE {adapt_counts['collapse']}, копий {adapt_counts['copy']}"
+                           if width_adapt else ""))
         overrides[f"{arch_base}.block_count"] = (len(order), GGUFValueType.UINT32, None)
         for lid, reasons in sorted(skipped_layers.items()):
             warn(f"слой донора blk.{lid} пропущен: {reasons[0]}"
@@ -652,15 +881,24 @@ def main() -> None:
                     continue
                 ext = []
                 oob = False
-                for src, lid in order:
-                    if src == "a" or lid < len(val):
-                        ext.append(val[lid])
-                    else:
-                        ext.append(val[lid % len(val)])
-                        oob = True
+                if width_adapt:
+                    p = w_period if w_period else detect_period(list(val))
+                    for i in range(len(order)):
+                        ext.append(val[i] if i < len(val) else val[i % p])
+                        oob = oob or i >= len(val)
+                    log(f"KV {key}: паттерн базы период {p} "
+                        f"({[v for v in val[:2*p]][:2*p]})")
+                else:
+                    for src, lid in order:
+                        if src == "a" or lid < len(val):
+                            ext.append(val[lid])
+                        else:
+                            ext.append(val[lid % len(val)])
+                            oob = True
                 overrides[key] = (ext, fld.types[0], fld.types[1])
                 log(f"KV {key} продлён: {len(val)} -> {len(ext)}"
-                    + (" (с зацикливанием индексов донора)" if oob else ""))
+                    + (" (по паттерну периода)" if (oob and width_adapt)
+                       else (" (с зацикливанием индексов донора)" if oob else "")))
 
     log(plan_summary)
     if args.dry_run:
