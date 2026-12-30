@@ -162,6 +162,9 @@ def llama_bench_help(root: Path) -> str:
         return (r.stdout or "") + (r.stderr or "")
     except (subprocess.TimeoutExpired, OSError):
         return ""
+
+
+def physical_threads() -> int:
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-Command",
                             "(Get-CimInstance Win32_Processor).NumberOfCores"],
@@ -550,11 +553,11 @@ def mode_tune(args) -> None:
 def check_mtp_support(model: str) -> bool:
     """Проверяет, поддерживает ли модель MTP (есть ли nextn_predict_layers)."""
     try:
-        from gguf import GGUFReader
-        r = GGUFReader(model)
-        arch = str(r.get_field("general.architecture") or "")
-        has_nextn = r.get_field(f"{arch}.nextn_predict_layers") is not None
-        return has_nextn
+        import importlib
+        gguf_mod = importlib.import_module("gguf")
+        reader = gguf_mod.GGUFReader(model)
+        arch = str(reader.get_field("general.architecture") or "")
+        return reader.get_field(f"{arch}.nextn_predict_layers") is not None
     except Exception:
         return False
 
