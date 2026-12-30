@@ -165,6 +165,8 @@ def run_bench(root: Path, model: str, extra: List[str], label: str,
 
 def build_args(cfg: Dict[str, object]) -> List[str]:
     args: List[str] = []
+    if cfg.get("device") == "none":
+        args += ["--device", "none"]
     if cfg.get("threads"):
         args += ["-t", str(cfg["threads"])]
     if cfg.get("batch"):
@@ -200,8 +202,8 @@ def resolve_fa(root: Path, model: str, help_text: str, timeout: int) -> Optional
         if c not in cands:
             cands.append(c)
     for c in cands:
-        if run_bench(root, model, ["-fa", c], f"probe -fa {c}",
-                     8, 8, min(timeout, 600)) is not None:
+        if run_bench(root, model, ["-fa", c, "--device", "none"],
+                      f"probe -fa {c}", 8, 8, min(timeout, 600)) is not None:
             return c
     return None
 
@@ -210,29 +212,34 @@ def build_levers(phys: int, logical: int, fa_val: Optional[str],
                  has_gpu: bool, help_text: str) -> List[Lever]:
     levers: List[Lever] = []
     if "--threads" in help_text or "-t," in help_text:
-        levers.append(Lever("t-phys", f"-t {phys} (физические ядра)", {"threads": phys}))
+        levers.append(Lever("t-phys", f"-t {phys} (физические ядра)",
+                            {"device": "none", "threads": phys}))
         if logical > phys:
             levers.append(Lever("t-log", f"-t {logical} (все логические)",
-                                {"threads": logical}))
+                                {"device": "none", "threads": logical}))
         if phys // 2 >= 1:
             levers.append(Lever("t-half", f"-t {max(1, phys // 2)} (половина ядер)",
-                                {"threads": max(1, phys // 2)}))
+                                {"device": "none", "threads": max(1, phys // 2)}))
     if fa_val and "--flash-attn" in help_text:
-        levers.append(Lever("fa", f"-fa {fa_val} (flash attention)", {"fa": fa_val}))
+        levers.append(Lever("fa", f"-fa {fa_val} (flash attention)",
+                            {"device": "none", "fa": fa_val}))
         if "--cache-type-k" in help_text:
             levers.append(Lever("kv-q8", f"KV-кэш q8_0 + -fa {fa_val}",
-                                {"ctk": "q8_0", "ctv": "q8_0", "fa": fa_val}))
+                                {"device": "none", "ctk": "q8_0", "ctv": "q8_0", "fa": fa_val}))
             levers.append(Lever("kv-q4", f"KV-кэш q4_0 + -fa {fa_val}",
-                                {"ctk": "q4_0", "ctv": "q4_0", "fa": fa_val}))
+                                {"device": "none", "ctk": "q4_0", "ctv": "q4_0", "fa": fa_val}))
     if "--batch-size" in help_text:
-        levers.append(Lever("b2048", "-b 2048 (батч промпта)", {"batch": 2048}))
+        levers.append(Lever("b2048", "-b 2048 (батч промпта)",
+                            {"device": "none", "batch": 2048}))
     if "--ubatch-size" in help_text:
-        levers.append(Lever("ub512", "-ub 512 (физический батч)", {"ubatch": 512}))
+        levers.append(Lever("ub512", "-ub 512 (физический батч)",
+                            {"device": "none", "ubatch": 512}))
     if has_gpu and "--n-gpu-layers" in help_text:
-        levers.append(Lever("ngl99", "-ngl 99 (слои на GPU)", {"ngl": 99}))
+        levers.append(Lever("ngl99", "-ngl 99 (слои на GPU)",
+                            {"device": None, "ngl": 99}))
         if "--n-cpu-moe" in help_text:
             levers.append(Lever("ncm999", "--n-cpu-moe 999 (MoE-эксперты в RAM)",
-                               {"ncpu_moe": 999}))
+                                {"device": None, "ngl": 99, "ncpu_moe": 999}))
     return levers
 
 
@@ -328,7 +335,8 @@ def check_model(model: str) -> None:
 def mode_bench(args) -> None:
     check_model(args.model)
     root = find_root()
-    res = run_bench(root, args.model, [], "baseline", args.p, args.n, args.timeout)
+    res = run_bench(root, args.model, ["--device", "none"], "baseline",
+                    args.p, args.n, args.timeout)
     if res is None:
         die("baseline не замерился — проверьте модель и llama-bench")
     log(f"ИТОГ baseline: tg{args.n} = {res['tg']:.2f} tok/s"
@@ -339,7 +347,8 @@ def mode_tune(args) -> None:
     check_model(args.model)
     root = find_root()
     help_text = llama_bench_help(root)
-    base = run_bench(root, args.model, [], "baseline", args.p, args.n, args.timeout)
+    base = run_bench(root, args.model, ["--device", "none"], "baseline",
+                     args.p, args.n, args.timeout)
     if base is None:
         die("baseline не замерился — проверьте модель и llama-bench")
 
@@ -371,12 +380,13 @@ def mode_tune(args) -> None:
 
     try:
         best_cfg, best_tg, history = greedy_tune(
-            bench_fn, {}, base["tg"], levers, args.max_rounds, args.min_gain)
+            bench_fn, {"device": "none"}, base["tg"], levers,
+            args.max_rounds, args.min_gain)
     except KeyboardInterrupt:
         log("прервано; сохраняю baseline как лучший результат")
-        save_results(args.model, base["tg"], {}, base["tg"],
+        save_results(args.model, base["tg"], {"device": "none"}, base["tg"],
                      history=[], p=args.p, n=args.n)
-        write_cmd(root, args.model, {}, base["tg"], base["tg"])
+        write_cmd(root, args.model, {"device": "none"}, base["tg"], base["tg"])
         sys.exit(130)
 
     save_results(args.model, base["tg"], best_cfg, best_tg, history,
@@ -406,6 +416,8 @@ def mode_launch(args) -> None:
         cfg["fa"] = args.fa
     if not cfg.get("threads"):
         cfg["threads"] = physical_threads()
+    if not cfg.get("ngl") and not cfg.get("ncpu_moe"):
+        cfg["device"] = "none"
     flags = build_args(cfg)
     if args.server:
         srv = tool(root, "llama-server")
@@ -474,6 +486,9 @@ def mode_selftest(args) -> None:
                               "-ngl", "99"],
           "build_args: порядок и состав")
     check(build_args({}) == [], "build_args: пустая конфигурация")
+    cfg2 = {"device": "none", "threads": 8}
+    check(build_args(cfg2) == ["--device", "none", "-t", "8"],
+          "build_args: device none")
 
     # resolve_fa: парсинг подсказки --help
     h_new = "  -fa, --flash-attn [on|off|auto]  flash attention (default: auto)\n"
