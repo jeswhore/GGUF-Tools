@@ -889,6 +889,11 @@ def mode_selftest(args) -> None:
         flags_old = probe_flags("--draft-max M --draft-n-min m --draft-p-min p")
         check(flags_old["max"] == "--draft-max", "flags: probe находит старые имена")
 
+        # Windows: GGUFReader/mmap держат дескрипторы — отпустить до удаления tmpdir.
+        import gc
+        del r3, t3, r2, t2, reader, tmap, orig_bytes
+        gc.collect()
+
     if failures:
         die(f"selftest провален: {len(failures)} проверок: {failures}")
     log("SELFTEST: PASS")
